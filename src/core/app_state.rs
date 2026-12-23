@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_SLEEP_AFTER_SECS: u64 = 300;
 
 pub const NEW_TAB_URL: &str = "millm://newtab";
+pub const DEFAULT_SEARCH_ENGINE: &str = "google";
+
+pub fn normalize_search_engine(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "duckduckgo" | "ddg" => "duckduckgo",
+        "bing" => "bing",
+        "youtube" | "yt" => "youtube",
+        _ => "google",
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Tab {
@@ -48,6 +58,8 @@ pub struct AppState {
     next_tab_number: u64,
     /// Segundos de inactividad tras los cuales una pestaña no activa se duerme.
     pub sleep_after_secs: u64,
+    /// Motor de búsqueda predeterminado (`google`, `duckduckgo`, `bing`, `youtube`).
+    pub search_engine: String,
 }
 
 impl Default for AppState {
@@ -64,7 +76,18 @@ impl AppState {
             private_mode: false,
             next_tab_number: 0,
             sleep_after_secs: DEFAULT_SLEEP_AFTER_SECS,
+            search_engine: DEFAULT_SEARCH_ENGINE.to_string(),
         }
+    }
+
+    pub fn search_engine(&self) -> &str {
+        &self.search_engine
+    }
+
+    pub fn set_search_engine(&mut self, engine: &str) -> &'static str {
+        let norm = normalize_search_engine(engine);
+        self.search_engine = norm.to_string();
+        norm
     }
 
     pub fn tabs(&self) -> &[Tab] {

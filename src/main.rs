@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! MiLLM Browser — navegador ultraliviano, local-first y extensible (Fases 1–5).
 //!
 //! - Fase 1: Core Shell Multi-WebView (`tao` + `wry`), Tab Sleeping real, SQLite, Modo Seguro.
@@ -25,9 +27,29 @@ use crate::shell::window::InitialPayload;
 use crate::storage::db::Db;
 
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
     if let Err(err) = run() {
         eprintln!("MiLLM Browser: error fatal: {err:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
+    {
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        // SAFETY: AttachConsole takes a constant sentinel DWORD and is safe to call once at startup.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }
 
@@ -91,6 +113,9 @@ fn run() -> anyhow::Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|s| s.clamp(30, 7_200))
         .unwrap_or(DEFAULT_SLEEP_AFTER_SECS);
+    if let Ok(Some(engine)) = db.get_setting("search_engine") {
+        state.set_search_engine(&engine);
+    }
 
     // URL posicional opcional: `millm-browser https://example.com`.
     let start_url = args.iter().find(|a| !a.starts_with("--")).cloned();

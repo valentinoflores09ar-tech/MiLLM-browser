@@ -7,53 +7,128 @@
   <style>/*{{MILLM_STYLES}}*/</style>
 </head>
 <body>
-  <header id="chromeBar" class="chrome" aria-label="Controles del navegador">
-    <nav class="controls" aria-label="Navegación">
-      <button id="btnBack" class="icon-btn" type="button" title="Atrás" aria-label="Atrás">←</button>
-      <button id="btnForward" class="icon-btn" type="button" title="Adelante" aria-label="Adelante">→</button>
-      <button id="btnReload" class="icon-btn" type="button" title="Recargar" aria-label="Recargar">⟳</button>
-    </nav>
-    <form id="navForm" class="omnibox" autocomplete="off" role="search">
-      <span id="omniIcon" class="lock" aria-hidden="true">⌂</span>
-      <input id="omnibox" type="text" spellcheck="false" placeholder="Buscá o escribí una URL (Ctrl+L)" aria-label="Barra de dirección y búsqueda" />
-      <button class="btn" type="submit">Ir</button>
-    </form>
-    <div id="moduleWidgets" class="module-widgets" role="toolbar" aria-label="Botones de módulos"></div>
-    <div class="chrome-right">
-      <button id="btnPrivate" class="icon-btn private-btn" type="button" title="Alternar modo privado para nuevas pestañas (sin historial ni cookies persistentes)" aria-label="Modo privado" aria-pressed="false">🕶</button>
-      <span id="privatePill" class="pill hidden" title="Las nuevas pestañas se abren en modo privado">Privado</span>
-      <button id="btnNewTab" class="icon-btn" type="button" title="Nueva pestaña (Ctrl+T)" aria-label="Nueva pestaña">+</button>
-      <button id="btnQuickFeedback" class="icon-btn" type="button" title="Sugerir función" aria-label="Sugerir función">💡</button>
-      <button id="btnConsole" class="icon-btn" type="button" title="Consola interna (Ctrl+`)" aria-label="Consola interna">▤</button>
-      <button id="btnSettings" class="icon-btn" type="button" title="Ajustes, módulos, bóveda y sandbox WASM" aria-label="Ajustes">⚙</button>
+  <div id="chromeTop" class="chrome-top">
+    <div id="tabStrip" class="tab-strip" role="tablist" aria-label="Pestañas">
+      <button id="btnNewTab" class="new-tab-btn" type="button" title="Nueva pestaña (Ctrl+T)" aria-label="Nueva pestaña">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+      </button>
     </div>
-  </header>
 
-  <div id="tabStrip" class="tab-strip" role="tablist" aria-label="Pestañas"></div>
+    <header id="chromeBar" class="chrome" aria-label="Controles del navegador">
+      <nav class="controls" aria-label="Navegación">
+        <button id="btnBack" class="icon-btn" type="button" title="Atrás (Alt+←)" aria-label="Atrás">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5"/></svg>
+        </button>
+        <button id="btnForward" class="icon-btn" type="button" title="Adelante (Alt+→)" aria-label="Adelante">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 3.5L10 8l-4.5 4.5"/></svg>
+        </button>
+        <button id="btnReload" class="icon-btn" type="button" title="Recargar (Ctrl+R)" aria-label="Recargar">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54L13 5.9"/><path d="M13 2.8v3.1H9.9"/></svg>
+        </button>
+        <button id="btnHome" class="icon-btn" type="button" title="Inicio (Nueva pestaña)" aria-label="Inicio">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.2L8 2.6l5.5 4.6"/><path d="M4.2 6.5v6.4a.6.6 0 0 0 .6.6h6.4a.6.6 0 0 0 .6-.6V6.5"/></svg>
+        </button>
+      </nav>
+
+      <form id="navForm" class="omnibox" autocomplete="off" role="search">
+        <span id="omniIcon" class="omni-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.3"/><path d="M10.4 10.4L13.4 13.4"/></svg>
+        </span>
+        <input id="omnibox" type="text" spellcheck="false" placeholder="Buscar en Google o escribir una URL (Ctrl+L)" aria-label="Barra de dirección y búsqueda" />
+        <button id="btnEngineCycle" class="engine-pill" type="button" title="Cambiar buscador predeterminado (clic para alternar)" aria-label="Cambiar buscador">G</button>
+        <button class="omni-go" type="submit" title="Ir / Buscar" aria-label="Ir">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h9.5M8.8 4.2L12.8 8l-4 3.8"/></svg>
+        </button>
+      </form>
+
+      <div id="moduleWidgets" class="module-widgets" role="toolbar" aria-label="Módulos"></div>
+
+      <div class="chrome-right">
+        <button id="btnPrivate" class="icon-btn private-btn" type="button" title="Modo privado para nuevas pestañas" aria-label="Modo privado" aria-pressed="false">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7.5h12"/><path d="M4.2 7.5L5.4 3.8a.8.8 0 0 1 .76-.55h3.68a.8.8 0 0 1 .76.55l1.2 3.7"/><circle cx="5.4" cy="11" r="2"/><circle cx="10.6" cy="11" r="2"/><path d="M7.4 10.8h1.2"/></svg>
+        </button>
+        <span id="privatePill" class="pill hidden" title="Las nuevas pestañas se abren en modo privado">Privado</span>
+        <button id="btnShield" class="shield-btn" type="button" title="Escudo de red / Proxy local (clic para ver consola)" aria-label="Estado del escudo de red">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3.3-2.1 5.6-5 6.4-2.9-.8-5-3.1-5-6.4v-4l5-2z"/></svg>
+          <span id="shieldCount">0</span>
+        </button>
+        <button id="btnConsole" class="icon-btn" type="button" title="Consola interna (Ctrl+`)" aria-label="Consola interna">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="2"/><path d="M5 6.2L7 8l-2 1.8M8.5 10h2.5"/></svg>
+        </button>
+        <button id="btnSettings" class="icon-btn" type="button" title="Ajustes, módulos, bóveda y WASM" aria-label="Ajustes">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 8a5.2 5.2 0 0 0-.1-.95l1.3-1-1.3-2.25-1.56.55a5.3 5.3 0 0 0-1.64-.95L9.5 1.8H6.5l-.4 1.6a5.3 5.3 0 0 0-1.64.95L2.9 3.8 1.6 6.05l1.3 1a5.2 5.2 0 0 0 0 1.9l-1.3 1 1.3 2.25 1.56-.55c.5.38 1.05.7 1.64.95l.4 1.6h3l.4-1.6c.59-.25 1.14-.57 1.64-.95l1.56.55 1.3-2.25-1.3-1c.07-.31.1-.63.1-.95z"/></svg>
+        </button>
+      </div>
+      <div id="loadBar" class="load-bar hidden" aria-hidden="true"></div>
+    </header>
+  </div>
 
   <main id="stage" class="stage" aria-label="Nueva pestaña">
     <div id="stageEmpty" class="stage-empty">
-      <div class="brand" aria-hidden="true">M</div>
-      <h1>MiLLM Browser</h1>
-      <p class="muted">Lienzo blanco vivo. Núcleo mínimo en Rust, módulos tuyos.</p>
-      <p id="stageInfo" class="stage-info muted" aria-live="polite"></p>
-      <div class="quick-links">
-        <button class="chip-btn" type="button" data-quick-url="https://duckduckgo.com">DuckDuckGo</button>
-        <button class="chip-btn" type="button" data-quick-url="http://127.0.0.1:7860">MiLLM Studio (:7860)</button>
-        <button class="chip-btn" type="button" data-open-settings="modules">Generar módulo con IA</button>
-        <button class="chip-btn" type="button" data-open-settings="wasm">Probar Sandbox WASM</button>
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true">M</div>
+        <h1 class="brand-title">MiLLM Browser</h1>
       </div>
-      <p class="stage-note">
-        Atajos: <code>Ctrl+L</code> dirección · <code>Ctrl+T</code> nueva pestaña · <code>Ctrl+W</code> cerrar · <code>Ctrl+`</code> consola interna.
-        Las páginas web cargan en WebViews hijos aislados con proxy local <code>net_rules</code> y Tab Sleeping automático.
-      </p>
+
+      <form id="newTabSearchForm" class="hero-search" autocomplete="off" role="search">
+        <svg class="hero-search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/></svg>
+        <input id="newTabSearchInput" type="text" spellcheck="false" placeholder="Buscá en Google o escribí una dirección web..." aria-label="Buscar en la web" />
+        <button class="hero-search-btn" type="submit">Buscar</button>
+      </form>
+
+      <div id="enginePicker" class="engine-picker" role="group" aria-label="Buscador predeterminado">
+        <button class="epill active" type="button" data-engine="google">Google</button>
+        <button class="epill" type="button" data-engine="duckduckgo">DuckDuckGo</button>
+        <button class="epill" type="button" data-engine="youtube">YouTube</button>
+        <button class="epill" type="button" data-engine="bing">Bing</button>
+      </div>
+
+      <div class="shortcut-grid" aria-label="Accesos rápidos">
+        <button class="shortcut-tile" type="button" data-quick-url="https://www.google.com">
+          <span class="tile-icon tile-google">
+            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.8 10.2h-6.6M15.4 6A6.8 6.8 0 1 0 16.8 10.2"/></svg>
+          </span>
+          <span class="tile-label">Google</span>
+        </button>
+        <button class="shortcut-tile" type="button" data-quick-url="https://www.youtube.com">
+          <span class="tile-icon tile-yt">
+            <svg viewBox="0 0 20 20" width="20" height="20" fill="currentColor"><path d="M17.2 6.3a2 2 0 0 0-1.4-1.4C14.5 4.5 10 4.5 10 4.5s-4.5 0-5.8.4a2 2 0 0 0-1.4 1.4A21 21 0 0 0 2.5 10c0 1.3.1 2.6.3 3.7a2 2 0 0 0 1.4 1.4c1.3.4 5.8.4 5.8.4s4.5 0 5.8-.4a2 2 0 0 0 1.4-1.4c.2-1.1.3-2.4.3-3.7 0-1.3-.1-2.6-.3-3.7zM8.5 12.3V7.7L12.6 10l-4.1 2.3z"/></svg>
+          </span>
+          <span class="tile-label">YouTube</span>
+        </button>
+        <button class="shortcut-tile" type="button" data-quick-url="https://github.com">
+          <span class="tile-icon tile-gh">
+            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 16.5v-2.4c0-.7.2-1.3.6-1.6-2-.2-4.1-1-4.1-4.4 0-1 .3-1.8.9-2.4-.1-.2-.4-1.1.1-2.4 0 0 .8-.2 2.5 1a8.6 8.6 0 0 1 4.6 0c1.7-1.2 2.5-1 2.5-1 .5 1.3.2 2.2.1 2.4.6.6.9 1.4.9 2.4 0 3.4-2.1 4.2-4.1 4.4.4.3.6 1 .6 1.8v2.2"/></svg>
+          </span>
+          <span class="tile-label">GitHub</span>
+        </button>
+        <button class="shortcut-tile" type="button" data-quick-url="https://es.wikipedia.org">
+          <span class="tile-icon tile-wiki">
+            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5l2.8 9 2.6-7.2L11 14.5l2.8-9M13.8 5.5H17M3 5.5h3"/></svg>
+          </span>
+          <span class="tile-label">Wikipedia</span>
+        </button>
+        <button class="shortcut-tile" type="button" data-quick-url="http://127.0.0.1:7860">
+          <span class="tile-icon tile-millm">
+            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15.5V4.5l6 6.2 6-6.2v11"/></svg>
+          </span>
+          <span class="tile-label">MiLLM Studio</span>
+        </button>
+      </div>
+
+      <div class="tool-pills">
+        <button class="tool-pill" type="button" data-open-settings="modules">Módulos IA</button>
+        <button class="tool-pill" type="button" data-open-settings="wasm">Sandbox WASM</button>
+        <button class="tool-pill" type="button" data-open-settings="vault">Bóveda</button>
+        <button class="tool-pill" type="button" id="btnStageConsole">Consola</button>
+      </div>
     </div>
   </main>
 
-  <section id="settingsPanel" class="settings hidden" aria-label="Panel centralizado de Ajustes">
+  <section id="settingsPanel" class="settings hidden" aria-label="Ajustes de MiLLM Browser">
     <header class="settings-head">
       <div class="settings-title-wrap">
-        <strong>Ajustes · MiLLM Browser</strong>
+        <strong>Ajustes</strong>
         <nav class="settings-tabs" role="tablist" aria-label="Secciones de ajustes">
           <button class="stab active" type="button" role="tab" data-stab="modules" aria-selected="true">Módulos e IA</button>
           <button class="stab" type="button" role="tab" data-stab="wasm" aria-selected="false">Dev · WASM</button>
@@ -64,16 +139,15 @@
       </div>
       <div class="settings-actions">
         <button id="btnPromptGuide" class="btn-mini" type="button" title="Copia la especificación MiLLM v1.0 para pegarla en cualquier IA">Copiar Prompt Guía</button>
-        <button id="btnCloseSettings" class="btn-mini" type="button" aria-label="Cerrar ajustes">✕ Cerrar</button>
+        <button id="btnCloseSettings" class="btn-mini" type="button" aria-label="Cerrar ajustes">Cerrar</button>
       </div>
     </header>
 
     <div class="settings-body">
-      <!-- ==================== TAB 1: MÓDULOS E IA ==================== -->
       <div class="stab-pane" data-pane="modules">
         <div class="card">
           <div class="card-head">
-            <strong>Carril Visual / IA · Generar módulo in-app</strong>
+            <strong>Generar módulo con IA</strong>
             <span class="muted small">Compatible con /v1/chat/completions (MiLLM Studio, Ollama, OpenAI, Gemini, DeepSeek, OpenRouter)</span>
           </div>
           <div class="form-grid">
@@ -86,12 +160,12 @@
               </select>
             </label>
             <label class="field">
-              <span>Modelo (si usás servidor local directo)</span>
+              <span>Modelo</span>
               <input id="aiLocalModel" type="text" value="millm-local" placeholder="ej. millm-local / qwen2.5-coder:7b" />
             </label>
           </div>
           <div class="install-row">
-            <textarea id="aiPromptInput" rows="3" placeholder="Describí la función que querés crear (ej.: «Bloqueá anuncios de trackers conocidos y agregá un botón para abrir DuckDuckGo»)..."></textarea>
+            <textarea id="aiPromptInput" rows="3" placeholder="Describí la función que querés crear..."></textarea>
             <div class="row-actions">
               <button id="btnAiGenerate" class="btn primary" type="button">Generar e instalar (Trial)</button>
               <span id="aiMsg" class="module-msg" role="status" aria-live="polite"></span>
@@ -101,11 +175,11 @@
 
         <div class="card">
           <div class="card-head">
-            <strong>Carril Manual · Instalar JSON (<code>millm_module.json</code> v1.0)</strong>
-            <span class="muted small">Todo módulo entra en cuarentena (Trial) y no corre hasta confirmar sus permisos.</span>
+            <strong>Instalar JSON manual (<code>millm_module.json</code>)</strong>
+            <span class="muted small">Todo módulo entra en cuarentena (Trial) hasta aprobar permisos.</span>
           </div>
           <div class="install-row">
-            <textarea id="moduleJson" rows="4" spellcheck="false" placeholder="Pegá acá el millm_module.json generado por cualquier IA y tocá «Instalar módulo»..."></textarea>
+            <textarea id="moduleJson" rows="4" spellcheck="false" placeholder="Pegá acá el millm_module.json..."></textarea>
             <div class="row-actions">
               <button id="btnInstallModule" class="btn" type="button">Instalar módulo</button>
               <span id="moduleMsg" class="module-msg" role="status" aria-live="polite"></span>
@@ -116,12 +190,11 @@
         <div id="moduleList" class="module-list"></div>
       </div>
 
-      <!-- ==================== TAB 2: DEV / WASM SANDBOX ==================== -->
       <div class="stab-pane hidden" data-pane="wasm">
         <div class="card">
           <div class="card-head">
-            <strong>Carril Dev · Sandbox WebAssembly + Watchdog (<code>wasmtime</code>)</strong>
-            <span class="muted small">Sin acceso a disco ni red · límites estrictos de CPU (fuel), RAM y timeout.</span>
+            <strong>Sandbox WebAssembly + Watchdog (<code>wasmtime</code>)</strong>
+            <span class="muted small">Sin disco ni red · límites de CPU (fuel), RAM y timeout.</span>
           </div>
           <div class="form-grid">
             <label class="field">
@@ -130,7 +203,7 @@
             </label>
             <label class="field inline-check">
               <input id="wasmIsBase64" type="checkbox" />
-              <span>La entrada es binario <code>.wasm</code> en Base64 (desmarcado = texto <code>.wat</code>)</span>
+              <span>Entrada binaria <code>.wasm</code> en Base64</span>
             </label>
           </div>
           <div class="install-row">
@@ -138,7 +211,7 @@
             <div class="row-actions">
               <button id="btnWasmRegister" class="btn primary" type="button">Registrar en Trial</button>
               <button id="btnWasmSampleOk" class="btn-mini" type="button">Ejemplo WAT válido</button>
-              <button id="btnWasmSampleLoop" class="btn-mini" type="button">Test Watchdog (bucle infinito)</button>
+              <button id="btnWasmSampleLoop" class="btn-mini" type="button">Test Watchdog</button>
             </div>
           </div>
           <div class="form-grid three-col">
@@ -160,7 +233,6 @@
         <div id="wasmList" class="module-list"></div>
       </div>
 
-      <!-- ==================== TAB 3: BÓVEDA CIFRADA ==================== -->
       <div class="stab-pane hidden" data-pane="vault">
         <div class="card">
           <div class="card-head">
@@ -168,7 +240,7 @@
             <span id="vaultBadge" class="module-state state-trial">Bloqueada</span>
           </div>
           <p class="settings-note muted">
-            Las llaves se cifran localmente en <code>vault.millm.enc</code> y jamás se devuelven en texto plano a la interfaz ni se escriben en logs.
+            Las claves se cifran en <code>vault.millm.enc</code> y nunca se devuelven en texto plano a la interfaz.
           </p>
           <div class="row-actions">
             <input id="vaultPassphrase" class="grow-input" type="password" placeholder="Frase maestra (mínimo 6 caracteres)..." autocomplete="off" />
@@ -191,25 +263,13 @@
             </div>
           </div>
           <div class="form-grid">
-            <label class="field">
-              <span>ID del perfil</span>
-              <input id="vpId" type="text" placeholder="ej. deepseek-main" />
-            </label>
-            <label class="field">
-              <span>Proveedor</span>
-              <input id="vpProvider" type="text" placeholder="deepseek / openai / gemini / ollama" />
-            </label>
-            <label class="field">
-              <span>Endpoint (/v1/chat/completions)</span>
-              <input id="vpEndpoint" type="text" placeholder="https://api.deepseek.com/v1/chat/completions" />
-            </label>
-            <label class="field">
-              <span>Modelo</span>
-              <input id="vpModel" type="text" placeholder="deepseek-chat" />
-            </label>
+            <label class="field"><span>ID del perfil</span><input id="vpId" type="text" placeholder="ej. deepseek-main" /></label>
+            <label class="field"><span>Proveedor</span><input id="vpProvider" type="text" placeholder="deepseek / openai / gemini" /></label>
+            <label class="field"><span>Endpoint</span><input id="vpEndpoint" type="text" placeholder="https://api.deepseek.com/v1/chat/completions" /></label>
+            <label class="field"><span>Modelo</span><input id="vpModel" type="text" placeholder="deepseek-chat" /></label>
           </div>
           <label class="field">
-            <span>API Key (opcional para modelos locales; dejar vacío al editar conserva la actual)</span>
+            <span>API Key (opcional para modelos locales)</span>
             <input id="vpApiKey" type="password" placeholder="sk-..." autocomplete="off" />
           </label>
           <div class="row-actions">
@@ -220,42 +280,26 @@
         <div id="vaultList" class="module-list"></div>
       </div>
 
-      <!-- ==================== TAB 4: BACKUP CIFRADO ==================== -->
       <div class="stab-pane hidden" data-pane="backup">
         <div class="card">
           <div class="card-head">
-            <strong>Exportar respaldo cifrado del perfil (SQLite + módulos + net_rules)</strong>
-            <span class="muted small">Cifrado con AES-256-GCM + Argon2id</span>
+            <strong>Exportar respaldo cifrado</strong>
+            <span class="muted small">AES-256-GCM + Argon2id</span>
           </div>
           <div class="form-grid">
-            <label class="field">
-              <span>Ruta de salida (vacío = carpeta de datos automática)</span>
-              <input id="backupExportPath" type="text" placeholder="ej. C:\Users\tu-usuario\Desktop\mi-perfil.millm-backup.enc" />
-            </label>
-            <label class="field">
-              <span>Frase secreta del respaldo (mín. 6 caracteres)</span>
-              <input id="backupExportPass" type="password" placeholder="Frase para cifrar..." autocomplete="off" />
-            </label>
+            <label class="field"><span>Ruta de salida</span><input id="backupExportPath" type="text" placeholder="Vacío = carpeta de datos automática" /></label>
+            <label class="field"><span>Frase secreta (mín. 6 caracteres)</span><input id="backupExportPass" type="password" autocomplete="off" /></label>
           </div>
           <div class="row-actions">
-            <button id="btnBackupExport" class="btn primary" type="button">Exportar respaldo cifrado</button>
+            <button id="btnBackupExport" class="btn primary" type="button">Exportar respaldo</button>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-head">
-            <strong>Importar y restaurar respaldo cifrado</strong>
-            <span class="muted small">Valida firma AES-GCM, cabecera SQLite y cada manifiesto antes de escribir.</span>
-          </div>
+          <div class="card-head"><strong>Importar respaldo cifrado</strong></div>
           <div class="form-grid">
-            <label class="field">
-              <span>Ruta del archivo <code>.millm-backup.enc</code></span>
-              <input id="backupImportPath" type="text" placeholder="Ruta completa al archivo cifrado..." />
-            </label>
-            <label class="field">
-              <span>Frase secreta del respaldo</span>
-              <input id="backupImportPass" type="password" placeholder="Frase para descifrar..." autocomplete="off" />
-            </label>
+            <label class="field"><span>Ruta del archivo <code>.millm-backup.enc</code></span><input id="backupImportPath" type="text" /></label>
+            <label class="field"><span>Frase secreta</span><input id="backupImportPass" type="password" autocomplete="off" /></label>
           </div>
           <div class="row-actions">
             <button id="btnBackupImport" class="btn danger-outline" type="button">Restaurar perfil</button>
@@ -264,63 +308,60 @@
         <p id="backupMsg" class="module-msg" role="status" aria-live="polite"></p>
       </div>
 
-      <!-- ==================== TAB 5: PRIVACIDAD, TELEMETRÍA Y FEEDBACK ==================== -->
       <div class="stab-pane hidden" data-pane="privacy">
         <div class="card">
-          <div class="card-head">
-            <strong>Recursos e Historial Local</strong>
-          </div>
+          <div class="card-head"><strong>Buscador, Memoria e Historial</strong></div>
           <div class="form-grid">
             <label class="field">
-              <span>Tab Sleeping automático (suspender pestañas inactivas)</span>
+              <span>Buscador predeterminado</span>
+              <select id="searchEngineSelect">
+                <option value="google" selected>Google</option>
+                <option value="duckduckgo">DuckDuckGo</option>
+                <option value="youtube">YouTube</option>
+                <option value="bing">Bing</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Tab Sleeping automático</span>
               <select id="sleepTimeoutSelect">
-                <option value="60">1 minuto (ahorro extremo 2 GB RAM)</option>
+                <option value="60">1 minuto (ahorro extremo)</option>
                 <option value="300" selected>5 minutos (recomendado)</option>
                 <option value="900">15 minutos</option>
                 <option value="1800">30 minutos</option>
               </select>
             </label>
-            <div class="field">
-              <span>Historial guardado en SQLite</span>
-              <div class="row-actions">
-                <button id="btnRefreshHistory" class="btn-mini" type="button">Ver historial</button>
-                <button id="btnClearHistory" class="btn-mini danger-mini" type="button">Borrar historial</button>
-              </div>
-            </div>
+          </div>
+          <div class="row-actions">
+            <button id="btnRefreshHistory" class="btn-mini" type="button">Ver historial</button>
+            <button id="btnClearHistory" class="btn-mini danger-mini" type="button">Borrar historial</button>
           </div>
           <div id="historyList" class="history-list"></div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <strong>Telemetría de fallos sanitizada (Opt-in · DESACTIVADA por defecto)</strong>
+            <strong>Telemetría de fallos (Opt-in · desactivada por defecto)</strong>
             <span id="telemetryBadge" class="module-state state-trial">Desactivada</span>
           </div>
           <label class="inline-check">
             <input id="chkTelemetry" type="checkbox" />
-            <span>Habilitar reportes sanitizados de fallos del motor (jamás incluye URLs, cookies, rutas locales ni API keys)</span>
+            <span>Habilitar reportes sanitizados sin URLs, cookies ni API keys</span>
           </label>
           <pre id="telemetryPreview" class="code-preview"></pre>
           <div class="row-actions">
-            <button id="btnOpenCrashReport" class="btn-mini" type="button">Preparar reporte sanitizado en GitHub</button>
+            <button id="btnOpenCrashReport" class="btn-mini" type="button">Preparar reporte en GitHub</button>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-head">
-            <strong>Sugerir función</strong>
-            <span class="muted small">Enviá una idea o pedísela directo a tu IA en «Módulos e IA»</span>
-          </div>
+          <div class="card-head"><strong>Sugerir función</strong></div>
           <div class="form-grid">
-            <label class="field">
-              <span>Título de la idea</span>
-              <input id="fbTitle" type="text" placeholder="ej. Modo lectura con atajo Ctrl+Shift+R" />
-            </label>
+            <label class="field"><span>Título</span><input id="fbTitle" type="text" placeholder="ej. Marcadores rápidos" /></label>
           </div>
           <div class="install-row">
-            <textarea id="fbDesc" rows="3" placeholder="Contá qué función te gustaría ver en MiLLM Browser..."></textarea>
+            <textarea id="fbDesc" rows="3" placeholder="Describí la mejora..."></textarea>
             <div class="row-actions">
-              <button id="btnSuggestOpen" class="btn primary" type="button">Sugerir función (abrir GitHub)</button>
+              <button id="btnSuggestOpen" class="btn primary" type="button">Abrir en GitHub</button>
               <button id="btnSuggestCopy" class="btn" type="button">Copiar plantilla</button>
               <span id="fbMsg" class="module-msg" role="status" aria-live="polite"></span>
             </div>
@@ -332,19 +373,19 @@
 
   <section id="consolePanel" class="console hidden" aria-label="Consola interna">
     <header class="console-head">
-      <strong>Consola interna · Watchdog &amp; Proxy</strong>
+      <strong>Consola interna · Proxy &amp; Watchdog</strong>
       <div class="console-actions">
         <button id="btnClearConsole" class="btn-mini" type="button">Limpiar</button>
-        <button id="btnCloseConsole" class="btn-mini" type="button" aria-label="Cerrar consola">✕</button>
+        <button id="btnCloseConsole" class="btn-mini" type="button" aria-label="Cerrar consola">Cerrar</button>
       </div>
     </header>
     <div id="consoleLog" class="console-log" role="log" aria-live="polite"></div>
   </section>
 
-  <footer id="statusBar" class="status">
-    <span id="statusText">Listo</span>
-    <span id="engineText" class="muted">MiLLM Browser · Fases 1–5</span>
-  </footer>
+  <div id="toastBanner" class="toast hidden" role="status" aria-live="polite">
+    <span id="toastText"></span>
+    <button id="btnCloseToast" class="toast-close" type="button" aria-label="Cerrar aviso">×</button>
+  </div>
 
   <script>/*{{MILLM_SCRIPT}}*/</script>
 </body>

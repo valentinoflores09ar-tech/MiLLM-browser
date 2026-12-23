@@ -28,7 +28,7 @@ use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder};
+use wry::{PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::ai_client::{self, AiRequestConfig, GeneratedModule};
 use crate::core::app_state::AppState;
@@ -126,8 +126,8 @@ struct ChromeLayout {
 impl Default for ChromeLayout {
     fn default() -> Self {
         Self {
-            top: 90.0,
-            bottom: 26.0,
+            top: 84.0,
+            bottom: 0.0,
             content_visible: true,
         }
     }
@@ -259,10 +259,14 @@ impl WebViewHost {
 
 struct BrowserShell {
     host: WebViewHost,
+    _chrome_ctx: WebContext,
+    content_ctx: WebContext,
+    private_ctx: WebContext,
     chrome_webview: WebView,
     tab_views: HashMap<String, WebView>,
     layout: ChromeLayout,
     win_size: (f64, f64),
+    should_exit: bool,
 
     state: AppState,
     console: Console,
@@ -331,11 +335,28 @@ impl BrowserShell {
         self.layout.content_visible && h > 10.0
     }
 
+    fn sync_window_title(&self) {
+        let title = self
+            .state
+            .active_tab_id()
+            .and_then(|id| self.state.tab(id))
+            .map(|tab| {
+                let t = tab.title.trim();
+                if tab.url == crate::core::app_state::NEW_TAB_URL
+                    || t.is_empty()
+                    || t == "Nueva pestaña"
+                {
+                    "MiLLM Browser".to_string()
+                } else {
+                    format!("{t} — MiLLM Browser")
+                }
+            })
+            .unwrap_or_else(|| "MiLLM Browser".to_string());
+        self.host.window.set_title(&title);
+    }
+
     fn resize_all(&mut self, win_w: f64, win_h: f64) {
         self.win_size = (win_w.max(1.0), win_h.max(1.0));
-        let _ = self
-            .chrome_webview
-            .set_bounds(full_rect(self.win_size.0, self.win_size.1));
         self.sync_tab_views();
     }
 
@@ -364,21 +385,43 @@ impl BrowserShell {
             }
         }
 
-        // Mostrar únicamente la pestaña activa cuando no hay overlay abierto.
-        for (id, wv) in &self.tab_views {
-            let show = can_show && active_id.as_deref() == Some(id.as_str());
-            if show {
-                let _ = wv.set_bounds(rect);
-                let _ = wv.set_visible(true);
-            } else {
+        // Geometría SIN solapamiento en Windows WebView2:
+        // - Cuando se muestra una web: Chrome UI solo ocupa la franja superior (0..top)
+        //   y el WebView de contenido ocupa exactamente el área inferior (top..win_h).
+        // - En Nueva Pestaña / Ajustes / Consola: Chrome UI ocupa toda la ventana.
+        let showing_web = can_show
+            && active_id
+                .as_deref()
+                .is_some_and(|id| self.tab_views.contains_key(id));
+
+        if showing_web {
+            let chrome_h = self.layout.top.clamp(1.0, self.win_size.1.max(1.0));
+            let _ = self.chrome_webview.set_bounds(Rect {
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(self.win_size.0.max(1.0), chrome_h).into(),
+            });
+            for (id, wv) in &self.tab_views {
+                if active_id.as_deref() == Some(id.as_str()) {
+                    let _ = wv.set_bounds(rect);
+                    let _ = wv.set_visible(true);
+                } else {
+                    let _ = wv.set_visible(false);
+                }
+            }
+        } else {
+            for wv in self.tab_views.values() {
                 let _ = wv.set_visible(false);
             }
+            let _ = self
+                .chrome_webview
+                .set_bounds(full_rect(self.win_size.0, self.win_size.1));
         }
     }
 
     fn create_tab_webview(&mut self, tab_id: &str, url: &str, private: bool, now: u64) {
         let rect = self.current_content_rect();
         let visible = self.content_area_visible() && self.state.active_tab_id() == Some(tab_id);
+        let proxy_addr = self.proxy_addr;
 
         let ipc_tx = self.content_ipc_tx.clone();
         let ipc_wake = self.event_proxy.clone();
@@ -396,10 +439,16 @@ impl BrowserShell {
         let nav_wake_title = self.event_proxy.clone();
         let nav_tab_title = tab_id.to_string();
 
-        let mut builder = WebViewBuilder::new()
+        let ctx = if private {
+            &mut self.private_ctx
+        } else {
+            &mut self.content_ctx
+        };
+        let mut builder = WebViewBuilder::new_with_web_context(ctx)
             .with_url(url)
             .with_bounds(rect)
             .with_visible(visible)
+            .with_background_color((9, 11, 16, 255))
             .with_incognito(private)
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
@@ -453,7 +502,7 @@ impl BrowserShell {
                 }
             });
 
-        if let Some(addr) = self.proxy_addr {
+        if let Some(addr) = proxy_addr {
             builder = builder.with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
                 host: "127.0.0.1".to_string(),
                 port: addr.port().to_string(),
@@ -465,10 +514,9 @@ impl BrowserShell {
                 self.tab_views.insert(tab_id.to_string(), wv);
             }
             Err(err) => {
-                self.log_and_push_error(
-                    format!("No se pudo crear WebView para {tab_id}: {err}"),
-                    now,
-                );
+                let msg = format!("No se pudo abrir la página en WebView2: {err}");
+                self.log_and_push_error(msg.clone(), now);
+                self.push_event(&CoreEvent::Error { message: msg }, now);
             }
         }
     }
@@ -600,15 +648,17 @@ impl BrowserShell {
                             }
                         }
                     }
-                    self.inject_dom_scripts_for_tab(&tab_id, &url, now);
+                self.inject_dom_scripts_for_tab(&tab_id, &url, now);
                 }
                 let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                 self.push_event(&snap, now);
+                self.sync_window_title();
             }
             ContentNavEvent::TitleChanged { tab_id, title } => {
                 if self.state.set_title(&tab_id, &title) {
                     let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                     self.push_event(&snap, now);
+                    self.sync_window_title();
                 }
             }
         }
@@ -1432,8 +1482,14 @@ impl BrowserShell {
                     now,
                 );
             }
-            // 4) Core Shell (pestañas, navegación, Tab Sleeping, modo privado)
+            // 4) Core Shell (pestañas, navegación, Tab Sleeping, modo privado, buscador)
             other => {
+                if let UiMessage::CloseTab { ref tab_id } = other {
+                    if self.state.tabs().len() <= 1 && self.state.tab(tab_id).is_some() {
+                        self.should_exit = true;
+                        return;
+                    }
+                }
                 let closed_tab_id = match &other {
                     UiMessage::CloseTab { tab_id } => Some(tab_id.clone()),
                     UiMessage::SleepTab { tab_id } => Some(tab_id.clone()),
@@ -1441,6 +1497,12 @@ impl BrowserShell {
                 };
                 let persist_sleep = match &other {
                     UiMessage::SetSleepTimeout { seconds } => Some((*seconds).clamp(30, 7_200)),
+                    _ => None,
+                };
+                let persist_engine = match &other {
+                    UiMessage::SetSearchEngine { engine } => {
+                        Some(crate::core::app_state::normalize_search_engine(engine).to_string())
+                    }
                     _ => None,
                 };
 
@@ -1458,10 +1520,20 @@ impl BrowserShell {
                         let _ = db.set_setting("sleep_after_secs", &secs.to_string());
                     }
                 }
+                if let Some(eng) = persist_engine {
+                    if let Some(db) = self.db.as_ref() {
+                        let _ = db.set_setting("search_engine", &eng);
+                    }
+                }
                 if let Some(tid) = closed_tab_id {
                     self.tab_views.remove(&tid);
                 }
 
+                // Push state/navigate events to Chrome UI BEFORE spawning child WebViews
+                // so the omnibox, tab title, and loading bar update instantaneously.
+                for ev in &events {
+                    self.push_event(ev, now);
+                }
                 for ev in &events {
                     match ev {
                         CoreEvent::Navigate { tab_id, url } => {
@@ -1472,9 +1544,9 @@ impl BrowserShell {
                         }
                         _ => {}
                     }
-                    self.push_event(ev, now);
                 }
                 self.sync_tab_views();
+                self.sync_window_title();
             }
         }
     }
@@ -1733,14 +1805,20 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let host = WebViewHost::new(window)?;
     let initial_size = host.logical_size();
 
-    // --- WebView del Chrome UI (SIN PAGE_SDK) ---
+    // --- WebContexts aislados (evita conflicto ERROR_INVALID_STATE de WebView2 con proxy) ---
+    let mut chrome_ctx = WebContext::new(Some(data_dir.join("wv_chrome")));
+    let content_ctx = WebContext::new(Some(data_dir.join("wv_content")));
+    let private_ctx = WebContext::new(Some(data_dir.join("wv_private")));
+
+    // --- WebView del Chrome UI (SIN PAGE_SDK y SIN proxy) ---
     let (chrome_ipc_tx, chrome_ipc_rx) = mpsc::channel::<String>();
     let chrome_wake = event_proxy.clone();
 
-    let chrome_builder = WebViewBuilder::new()
+    let chrome_builder = WebViewBuilder::new_with_web_context(&mut chrome_ctx)
         .with_html(chrome_html())
         .with_bounds(full_rect(initial_size.0, initial_size.1))
         .with_visible(true)
+        .with_background_color((9, 11, 16, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_clipboard(true)
         .with_ipc_handler(move |req| {
@@ -1768,10 +1846,14 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
 
     let mut shell = BrowserShell {
         host,
+        _chrome_ctx: chrome_ctx,
+        content_ctx,
+        private_ctx,
         chrome_webview,
         tab_views: HashMap::new(),
         layout: ChromeLayout::default(),
         win_size: initial_size,
+        should_exit: false,
         state,
         console,
         db: Some(db),
@@ -1814,6 +1896,13 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 while let Ok(raw) = chrome_ipc_rx.try_recv() {
                     let now = crate::core::now_unix();
                     shell.handle_chrome_ipc(&raw, now);
+                    if shell.should_exit {
+                        shell.tab_views.clear();
+                        shell.vault.lock();
+                        save_clean_exit(&shell.data_dir, &shell.crash_state);
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
                 }
             }
             Event::UserEvent(UserEvent::ContentIpc) => {

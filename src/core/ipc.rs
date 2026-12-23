@@ -54,6 +54,9 @@ pub enum UiMessage {
     SetSleepTimeout {
         seconds: u64,
     },
+    SetSearchEngine {
+        engine: String,
+    },
     Log {
         message: String,
     },
@@ -190,6 +193,7 @@ pub enum CoreEvent {
         private_mode: bool,
         safe_mode: bool,
         sleep_after_secs: u64,
+        search_engine: String,
     },
     Navigate {
         tab_id: String,
@@ -289,15 +293,31 @@ pub fn snapshot_event(state: &AppState, safe_mode: bool) -> CoreEvent {
         private_mode: state.private_mode(),
         safe_mode,
         sleep_after_secs: state.sleep_after_secs,
+        search_engine: state.search_engine().to_string(),
     }
+}
+
+fn search_url_for_engine(query: &str, engine: &str) -> String {
+    let encoded = encode_query(query);
+    match crate::core::app_state::normalize_search_engine(engine) {
+        "duckduckgo" => format!("https://duckduckgo.com/?q={encoded}"),
+        "bing" => format!("https://www.bing.com/search?q={encoded}"),
+        "youtube" => format!("https://www.youtube.com/results?search_query={encoded}"),
+        _ => format!("https://www.google.com/search?q={encoded}"),
+    }
+}
+
+/// Normaliza lo escrito en la barra unificada usando Google por defecto.
+pub fn normalize_navigation(raw: &str) -> Option<String> {
+    normalize_navigation_with_engine(raw, crate::core::app_state::DEFAULT_SEARCH_ENGINE)
 }
 
 /// Normaliza lo escrito en la barra unificada:
 /// - URL con esquema -> tal cual;
 /// - `localhost` / `127.0.0.1` -> `http://`;
 /// - dominio con punto -> `https://`;
-/// - cualquier otra cosa -> búsqueda en DuckDuckGo.
-pub fn normalize_navigation(raw: &str) -> Option<String> {
+/// - cualquier otra cosa -> búsqueda en el motor elegido (`google` por defecto).
+pub fn normalize_navigation_with_engine(raw: &str, engine: &str) -> Option<String> {
     let input = raw.trim();
     if input.is_empty() {
         return None;
@@ -309,16 +329,10 @@ pub fn normalize_navigation(raw: &str) -> Option<String> {
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             return Some(input.to_string());
         }
-        return Some(format!(
-            "https://duckduckgo.com/?q={}",
-            encode_query(input)
-        ));
+        return Some(search_url_for_engine(input, engine));
     }
     if input.contains(char::is_whitespace) {
-        return Some(format!(
-            "https://duckduckgo.com/?q={}",
-            encode_query(input)
-        ));
+        return Some(search_url_for_engine(input, engine));
     }
     let host = input.split('/').next().unwrap_or(input);
     if host == "localhost" || host.starts_with("localhost:") || host.starts_with("127.0.0.1") {
@@ -327,10 +341,7 @@ pub fn normalize_navigation(raw: &str) -> Option<String> {
     if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
         return Some(format!("https://{input}"));
     }
-    Some(format!(
-        "https://duckduckgo.com/?q={}",
-        encode_query(input)
-    ))
+    Some(search_url_for_engine(input, engine))
 }
 
 fn encode_query(input: &str) -> String {
@@ -375,7 +386,8 @@ pub fn dispatch(
             let target = if requested.trim().is_empty() || requested.trim() == NEW_TAB_URL {
                 NEW_TAB_URL.to_string()
             } else {
-                normalize_navigation(&requested).unwrap_or_else(|| NEW_TAB_URL.to_string())
+                normalize_navigation_with_engine(&requested, state.search_engine())
+                    .unwrap_or_else(|| NEW_TAB_URL.to_string())
             };
             let tab = state.new_tab(target.clone(), ctx.now);
             let entry = console.info(format!("Nueva pestaña {} -> {}", tab.id, target), ctx.now);
@@ -413,7 +425,8 @@ pub fn dispatch(
                 });
                 return events;
             };
-            let Some(target) = normalize_navigation(&url) else {
+            let Some(target) = normalize_navigation_with_engine(&url, state.search_engine())
+            else {
                 events.push(CoreEvent::Error {
                     message: "La URL está vacía".to_string(),
                 });
@@ -480,6 +493,15 @@ pub fn dispatch(
             state.sleep_after_secs = clamped;
             let entry = console.info(
                 format!("Tab Sleeping configurado en {clamped} segundos."),
+                ctx.now,
+            );
+            events.push(CoreEvent::Log { entry });
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::SetSearchEngine { engine } => {
+            let norm = state.set_search_engine(&engine);
+            let entry = console.info(
+                format!("Buscador predeterminado: {norm}"),
                 ctx.now,
             );
             events.push(CoreEvent::Log { entry });
@@ -570,7 +592,23 @@ mod tests {
         );
         assert_eq!(
             normalize_navigation("modelos de lenguaje").as_deref(),
-            Some("https://duckduckgo.com/?q=modelos+de+lenguaje")
+            Some("https://www.google.com/search?q=modelos+de+lenguaje")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("youtube", "google").as_deref(),
+            Some("https://www.google.com/search?q=youtube")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("rust", "duckduckgo").as_deref(),
+            Some("https://duckduckgo.com/?q=rust")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("rust", "bing").as_deref(),
+            Some("https://www.bing.com/search?q=rust")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("lofi", "youtube").as_deref(),
+            Some("https://www.youtube.com/results?search_query=lofi")
         );
         assert_eq!(
             normalize_navigation("millm://newtab").as_deref(),
@@ -578,15 +616,15 @@ mod tests {
         );
         assert_eq!(
             normalize_navigation("ftp://example.com").as_deref(),
-            Some("https://duckduckgo.com/?q=ftp%3A%2F%2Fexample.com")
+            Some("https://www.google.com/search?q=ftp%3A%2F%2Fexample.com")
         );
         assert_eq!(
             normalize_navigation("javascript://alert(1)").as_deref(),
-            Some("https://duckduckgo.com/?q=javascript%3A%2F%2Falert%281%29")
+            Some("https://www.google.com/search?q=javascript%3A%2F%2Falert%281%29")
         );
         assert_eq!(
             normalize_navigation("file:///etc/passwd").as_deref(),
-            Some("https://duckduckgo.com/?q=file%3A%2F%2F%2Fetc%2Fpasswd")
+            Some("https://www.google.com/search?q=file%3A%2F%2F%2Fetc%2Fpasswd")
         );
         assert_eq!(normalize_navigation("   "), None);
     }
@@ -618,7 +656,10 @@ mod tests {
             CoreEvent::Navigate { url, .. } => Some(url.clone()),
             _ => None,
         });
-        assert_eq!(nav.as_deref(), Some("https://duckduckgo.com/?q=hola+mundo"));
+        assert_eq!(
+            nav.as_deref(),
+            Some("https://www.google.com/search?q=hola+mundo")
+        );
     }
 
     #[test]
