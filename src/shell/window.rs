@@ -444,7 +444,7 @@ impl BrowserShell {
         } else {
             &mut self.content_ctx
         };
-        let mut builder = WebViewBuilder::new_with_web_context(ctx)
+        let mut builder = WebViewBuilder::with_web_context(ctx)
             .with_url(url)
             .with_bounds(rect)
             .with_visible(visible)
@@ -1814,7 +1814,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let (chrome_ipc_tx, chrome_ipc_rx) = mpsc::channel::<String>();
     let chrome_wake = event_proxy.clone();
 
-    let chrome_builder = WebViewBuilder::new_with_web_context(&mut chrome_ctx)
+    let chrome_builder = WebViewBuilder::with_web_context(&mut chrome_ctx)
         .with_html(chrome_html())
         .with_bounds(full_rect(initial_size.0, initial_size.1))
         .with_visible(true)
