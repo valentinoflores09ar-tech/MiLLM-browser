@@ -509,13 +509,12 @@ impl BrowserShell {
                 }
             })
             .with_new_window_req_handler(move |target_url| {
-                if target_url.starts_with("http://") || target_url.starts_with("https://") {
-                    if nav_tx_new
+                if (target_url.starts_with("http://") || target_url.starts_with("https://"))
+                    && nav_tx_new
                         .send(ContentNavEvent::NewTab { url: target_url })
                         .is_ok()
-                    {
-                        let _ = nav_wake_new.send_event(UserEvent::ContentNav);
-                    }
+                {
+                    let _ = nav_wake_new.send_event(UserEvent::ContentNav);
                 }
                 false
             });
