@@ -1029,9 +1029,9 @@ impl BrowserShell {
                         self.vault
                             .resolve_profile(pid.trim())
                             .map(|p| AiRequestConfig {
-                                endpoint: p.endpoint,
-                                model: p.model,
-                                api_key: p.api_key,
+                                endpoint: p.endpoint.clone(),
+                                model: p.model.clone(),
+                                api_key: p.api_key.clone(),
                             })
                             .map_err(|e| e.to_string())
                     } else if let (Some(ep), Some(m)) = (endpoint, model) {
@@ -1720,7 +1720,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
             "Proxy local desactivado: las reglas net_rules no se aplican.",
             now,
         ),
-    }
+    };
 
     // --- Ventana nativa + WebViewHost ---
     let window = WindowBuilder::new()

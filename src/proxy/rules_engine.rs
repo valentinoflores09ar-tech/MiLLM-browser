@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn ignora_comentarios_y_json_ambos_formatos() {
         let a = RulesEngine::from_json_str(
-            r#"{"rules":[{"action":"block","pattern":"# comentario"},{"action":"block","pattern":"||ads.com^"}]}"#,
+            r##"{"rules":[{"action":"block","pattern":"# comentario"},{"action":"block","pattern":"||ads.com^"}]}"##,
         )
         .expect("json");
         assert_eq!(a.len(), 1);
