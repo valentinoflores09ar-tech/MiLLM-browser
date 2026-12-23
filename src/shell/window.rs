@@ -1,0 +1,1877 @@
+//! Ventana principal Multi-WebView de MiLLM Browser (Fases 1–5).
+//!
+//! Arquitectura:
+//! - Ventana nativa `tao` + `WebViewHost` multiplataforma:
+//!   - Windows/macOS: `WebViewBuilder::build_as_child(&window)` con `wry::Rect`.
+//!   - Linux (X11 + Wayland): `gtk::Fixed` dentro de `window.default_vbox()` + `build_gtk(&fixed)`.
+//! - Un WebView base para la Chrome UI (`ui/chrome.html`) + un WebView hijo por
+//!   pestaña activa con contenido web (`http://`, `https://`, `file://`, `about:`).
+//! - Tab Sleeping real (`ControlFlow::WaitUntil` + `StartCause::ResumeTimeReached`):
+//!   destruye los WebViews de pestañas inactivas para liberar RAM en PCs de 2–4 GB
+//!   y los recrea al despertar/activar.
+//! - SDK `window.MiLLM` (`ui/sdk.js`) + `dom_script` inyectados **solo** en WebViews
+//!   de contenido (nunca en el Chrome UI), con tokens por sesión para `MiLLM.storage.*`.
+//! - Runtime Tokio compartido (2 worker threads) para Proxy local, Cliente IA y WASM Sandbox.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde::Deserialize;
+use tao::dpi::LogicalSize as TaoLogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder};
+
+use crate::ai_client::{self, AiRequestConfig, GeneratedModule};
+use crate::core::app_state::AppState;
+use crate::core::console::Console;
+use crate::core::ipc::{
+    self, CoreEvent, DispatchContext, DownloadItemView, HistoryItemView, ShellAction, UiMessage,
+};
+use crate::core::safe_mode::{self, CrashState};
+use crate::modules::{self, ModuleHandleCtx, ModuleManager};
+use crate::proxy::{self, ProxyEvent, RulesEngine};
+use crate::sandbox::{self, SandboxRegistry, SandboxRunReport, SandboxVerdict};
+use crate::storage::backup;
+use crate::storage::db::Db;
+use crate::telemetry::{self, TelemetryStatus, DEFAULT_GITHUB_REPO};
+use crate::vault::Vault;
+
+const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
+const CHROME_CSS: &str = include_str!("../../ui/styles.css");
+const CHROME_JS: &str = include_str!("../../ui/app.js");
+/// SDK de página (`window.MiLLM`) inyectado SOLO en WebViews de contenido.
+const PAGE_SDK: &str = include_str!("../../ui/sdk.js");
+
+const STYLES_MARKER: &str = "/*{{MILLM_STYLES}}*/";
+const SCRIPT_MARKER: &str = "/*{{MILLM_SCRIPT}}*/";
+
+const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_SDK_KEY_BYTES: usize = 128;
+const MAX_SDK_VAL_BYTES: usize = 64 * 1024;
+const MAX_SDK_LOG_CHARS: usize = 500;
+
+/// Señales ligeras para despertar el bucle de eventos `tao`.
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    ChromeIpc,
+    ContentIpc,
+    ContentNav,
+    Proxy,
+    AiResult,
+    WasmResult,
+}
+
+enum ContentNavEvent {
+    Navigating {
+        tab_id: String,
+        url: String,
+    },
+    PageLoad {
+        tab_id: String,
+        finished: bool,
+        url: String,
+    },
+    TitleChanged {
+        tab_id: String,
+        title: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentSdkMessage {
+    SdkLog {
+        #[serde(default)]
+        module_id: Option<String>,
+        message: String,
+    },
+    SdkStorageGet {
+        req_id: String,
+        module_id: String,
+        token: String,
+        key: String,
+    },
+    SdkStorageSet {
+        req_id: String,
+        module_id: String,
+        token: String,
+        key: String,
+        value: String,
+    },
+    SdkStorageRemove {
+        req_id: String,
+        module_id: String,
+        token: String,
+        key: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChromeLayout {
+    top: f64,
+    bottom: f64,
+    content_visible: bool,
+}
+
+impl Default for ChromeLayout {
+    fn default() -> Self {
+        Self {
+            top: 90.0,
+            bottom: 26.0,
+            content_visible: true,
+        }
+    }
+}
+
+/// Datos que `main` entrega al shell para arrancar.
+pub struct InitialPayload {
+    pub state: AppState,
+    pub console: Console,
+    pub db: Db,
+    pub data_dir: PathBuf,
+    pub crash_state: CrashState,
+    pub safe_mode: bool,
+    pub start_url: Option<String>,
+}
+
+/// Punto de extensión para el atajo Shift del Modo Seguro.
+pub fn is_shift_held() -> bool {
+    false
+}
+
+fn chrome_html() -> String {
+    CHROME_HTML
+        .replace(STYLES_MARKER, CHROME_CSS)
+        .replace(SCRIPT_MARKER, CHROME_JS)
+}
+
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("file://")
+        || url.starts_with("about:")
+}
+
+fn is_history_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn full_rect(w: f64, h: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+    }
+}
+
+fn content_rect(win_w: f64, win_h: f64, layout: &ChromeLayout) -> Rect {
+    let top = layout.top.clamp(0.0, win_h);
+    let bottom = layout.bottom.clamp(0.0, (win_h - top).max(0.0));
+    let height = (win_h - top - bottom).max(0.0);
+    Rect {
+        position: LogicalPosition::new(0.0, top).into(),
+        size: LogicalSize::new(win_w.max(1.0), height).into(),
+    }
+}
+
+fn rules_len(rules: &RwLock<RulesEngine>) -> usize {
+    match rules.read() {
+        Ok(guard) => guard.len(),
+        Err(poisoned) => poisoned.into_inner().len(),
+    }
+}
+
+fn proxy_event_to_log(event: ProxyEvent, now: u64, console: &mut Console) -> CoreEvent {
+    let entry = match event {
+        ProxyEvent::Info(message) => console.info(message, now),
+        ProxyEvent::Blocked { host, rule } => console.warn(
+            format!("Bloqueado {host} por regla net_rules «{rule}»"),
+            now,
+        ),
+        ProxyEvent::Error(message) => console.error(format!("Proxy: {message}"), now),
+    };
+    CoreEvent::Log { entry }
+}
+
+/// Abstrae la creación de WebViews hijos en Windows/macOS y Linux (X11 + Wayland).
+struct WebViewHost {
+    window: Window,
+    #[cfg(target_os = "linux")]
+    fixed: gtk::Fixed,
+}
+
+impl WebViewHost {
+    fn new(window: Window) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let fixed = {
+            use gtk::prelude::{BoxExt, WidgetExt};
+            use tao::platform::unix::WindowExtUnix;
+            let vbox = window
+                .default_vbox()
+                .ok_or_else(|| anyhow::anyhow!("la ventana GTK no expone default_vbox"))?;
+            let fixed = gtk::Fixed::new();
+            fixed.show_all();
+            vbox.pack_start(&fixed, true, true, 0);
+            fixed
+        };
+        Ok(Self {
+            window,
+            #[cfg(target_os = "linux")]
+            fixed,
+        })
+    }
+
+    fn build_child(&self, builder: WebViewBuilder<'_>) -> wry::Result<WebView> {
+        #[cfg(target_os = "linux")]
+        {
+            use wry::WebViewBuilderExtUnix;
+            builder.build_gtk(&self.fixed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder.build_as_child(&self.window)
+        }
+    }
+
+    fn logical_size(&self) -> (f64, f64) {
+        let scale = self.window.scale_factor().max(0.5);
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return (1200.0, 820.0);
+        }
+        (f64::from(size.width) / scale, f64::from(size.height) / scale)
+    }
+
+    fn logical_from_physical(&self, width: u32, height: u32) -> (f64, f64) {
+        let scale = self.window.scale_factor().max(0.5);
+        (f64::from(width) / scale, f64::from(height) / scale)
+    }
+}
+
+struct BrowserShell {
+    host: WebViewHost,
+    chrome_webview: WebView,
+    tab_views: HashMap<String, WebView>,
+    layout: ChromeLayout,
+    win_size: (f64, f64),
+
+    state: AppState,
+    console: Console,
+    db: Option<Db>,
+    data_dir: PathBuf,
+    crash_state: CrashState,
+    safe_mode: bool,
+
+    base_rules: RulesEngine,
+    rules: Arc<RwLock<RulesEngine>>,
+    proxy_addr: Option<SocketAddr>,
+    proxy_addr_str: Option<String>,
+
+    modules: ModuleManager,
+    module_tokens: HashMap<String, String>,
+    vault: Vault,
+    wasm_registry: SandboxRegistry,
+
+    runtime: tokio::runtime::Runtime,
+    event_proxy: EventLoopProxy<UserEvent>,
+
+    content_ipc_tx: mpsc::Sender<(String, String)>,
+    content_nav_tx: mpsc::Sender<ContentNavEvent>,
+    ai_tx: mpsc::Sender<Result<GeneratedModule, String>>,
+    wasm_tx: mpsc::Sender<SandboxRunReport>,
+}
+
+impl BrowserShell {
+    fn push_event(&mut self, event: &CoreEvent, now: u64) {
+        match serde_json::to_string(event) {
+            Ok(json) => {
+                let js = format!("window.__millmRecv && window.__millmRecv({json});");
+                if let Err(err) = self.chrome_webview.evaluate_script(&js) {
+                    self.console
+                        .error(format!("No se pudo evaluar JS en el Chrome: {err}"), now);
+                }
+            }
+            Err(err) => {
+                self.console
+                    .error(format!("No se pudo serializar un evento: {err}"), now);
+            }
+        }
+    }
+
+    fn log_and_push_info(&mut self, msg: impl Into<String>, now: u64) {
+        let entry = self.console.info(msg, now);
+        self.push_event(&CoreEvent::Log { entry }, now);
+    }
+
+    fn log_and_push_warn(&mut self, msg: impl Into<String>, now: u64) {
+        let entry = self.console.warn(msg, now);
+        self.push_event(&CoreEvent::Log { entry }, now);
+    }
+
+    fn log_and_push_error(&mut self, msg: impl Into<String>, now: u64) {
+        let entry = self.console.error(msg, now);
+        self.push_event(&CoreEvent::Log { entry }, now);
+    }
+
+    fn current_content_rect(&self) -> Rect {
+        content_rect(self.win_size.0, self.win_size.1, &self.layout)
+    }
+
+    fn content_area_visible(&self) -> bool {
+        let h = self.win_size.1 - self.layout.top - self.layout.bottom;
+        self.layout.content_visible && h > 10.0
+    }
+
+    fn resize_all(&mut self, win_w: f64, win_h: f64) {
+        self.win_size = (win_w.max(1.0), win_h.max(1.0));
+        let _ = self
+            .chrome_webview
+            .set_bounds(full_rect(self.win_size.0, self.win_size.1));
+        self.sync_tab_views();
+    }
+
+    fn sync_tab_views(&mut self) {
+        let rect = self.current_content_rect();
+        let can_show = self.content_area_visible();
+        let active_id = self.state.active_tab_id().map(str::to_string);
+
+        // Limpiar WebViews de pestañas eliminadas o dormidas.
+        let alive_tabs: HashMap<String, bool> = self
+            .state
+            .tabs()
+            .iter()
+            .map(|t| (t.id.clone(), !t.sleeping && is_web_url(&t.url)))
+            .collect();
+        self.tab_views
+            .retain(|id, _| alive_tabs.get(id).copied().unwrap_or(false));
+
+        // Asegurar WebView para la pestaña activa si tiene URL web y no está dormida.
+        if let Some(ref aid) = active_id {
+            if let Some(tab) = self.state.tab(aid).cloned() {
+                if !tab.sleeping && is_web_url(&tab.url) && !self.tab_views.contains_key(&tab.id) {
+                    let now = crate::core::now_unix();
+                    self.create_tab_webview(&tab.id, &tab.url, tab.private, now);
+                }
+            }
+        }
+
+        // Mostrar únicamente la pestaña activa cuando no hay overlay abierto.
+        for (id, wv) in &self.tab_views {
+            let show = can_show && active_id.as_deref() == Some(id.as_str());
+            if show {
+                let _ = wv.set_bounds(rect);
+                let _ = wv.set_visible(true);
+            } else {
+                let _ = wv.set_visible(false);
+            }
+        }
+    }
+
+    fn create_tab_webview(&mut self, tab_id: &str, url: &str, private: bool, now: u64) {
+        let rect = self.current_content_rect();
+        let visible = self.content_area_visible() && self.state.active_tab_id() == Some(tab_id);
+
+        let ipc_tx = self.content_ipc_tx.clone();
+        let ipc_wake = self.event_proxy.clone();
+        let ipc_tab = tab_id.to_string();
+
+        let nav_tx_policy = self.content_nav_tx.clone();
+        let nav_wake_policy = self.event_proxy.clone();
+        let nav_tab_policy = tab_id.to_string();
+
+        let nav_tx_load = self.content_nav_tx.clone();
+        let nav_wake_load = self.event_proxy.clone();
+        let nav_tab_load = tab_id.to_string();
+
+        let nav_tx_title = self.content_nav_tx.clone();
+        let nav_wake_title = self.event_proxy.clone();
+        let nav_tab_title = tab_id.to_string();
+
+        let mut builder = WebViewBuilder::new()
+            .with_url(url)
+            .with_bounds(rect)
+            .with_visible(visible)
+            .with_incognito(private)
+            .with_clipboard(true)
+            .with_devtools(cfg!(debug_assertions))
+            .with_initialization_script(PAGE_SDK)
+            .with_ipc_handler(move |req| {
+                let body = req.body().clone();
+                if ipc_tx.send((ipc_tab.clone(), body)).is_ok() {
+                    let _ = ipc_wake.send_event(UserEvent::ContentIpc);
+                }
+            })
+            .with_navigation_handler(move |target_url| {
+                let allowed = target_url.starts_with("http://")
+                    || target_url.starts_with("https://")
+                    || target_url.starts_with("about:")
+                    || target_url.starts_with("blob:")
+                    || target_url.starts_with("data:");
+                if allowed
+                    && nav_tx_policy
+                        .send(ContentNavEvent::Navigating {
+                            tab_id: nav_tab_policy.clone(),
+                            url: target_url,
+                        })
+                        .is_ok()
+                {
+                    let _ = nav_wake_policy.send_event(UserEvent::ContentNav);
+                }
+                allowed
+            })
+            .with_on_page_load_handler(move |event, loaded_url| {
+                let finished = matches!(event, PageLoadEvent::Finished);
+                if nav_tx_load
+                    .send(ContentNavEvent::PageLoad {
+                        tab_id: nav_tab_load.clone(),
+                        finished,
+                        url: loaded_url,
+                    })
+                    .is_ok()
+                {
+                    let _ = nav_wake_load.send_event(UserEvent::ContentNav);
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                if nav_tx_title
+                    .send(ContentNavEvent::TitleChanged {
+                        tab_id: nav_tab_title.clone(),
+                        title,
+                    })
+                    .is_ok()
+                {
+                    let _ = nav_wake_title.send_event(UserEvent::ContentNav);
+                }
+            });
+
+        if let Some(addr) = self.proxy_addr {
+            builder = builder.with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: addr.port().to_string(),
+            }));
+        }
+
+        match self.host.build_child(builder) {
+            Ok(wv) => {
+                self.tab_views.insert(tab_id.to_string(), wv);
+            }
+            Err(err) => {
+                self.log_and_push_error(
+                    format!("No se pudo crear WebView para {tab_id}: {err}"),
+                    now,
+                );
+            }
+        }
+    }
+
+    fn navigate_tab_webview(&mut self, tab_id: &str, url: &str, now: u64) {
+        if !is_web_url(url) {
+            self.tab_views.remove(tab_id);
+            self.sync_tab_views();
+            return;
+        }
+        let private = self.state.is_tab_private(tab_id);
+        if let Some(wv) = self.tab_views.get(tab_id) {
+            if let Err(err) = wv.load_url(url) {
+                self.log_and_push_error(format!("Error navegando {tab_id} a {url}: {err}"), now);
+            }
+        } else {
+            self.create_tab_webview(tab_id, url, private, now);
+        }
+        self.sync_tab_views();
+    }
+
+    fn run_shell_action(&mut self, tab_id: Option<&str>, action: &ShellAction, now: u64) {
+        let Some(id) = tab_id else {
+            return;
+        };
+        let Some(wv) = self.tab_views.get(id) else {
+            return;
+        };
+        let script = match action {
+            ShellAction::Back => "window.history.back();",
+            ShellAction::Forward => "window.history.forward();",
+            ShellAction::Reload => "window.location.reload();",
+        };
+        if let Err(err) = wv.evaluate_script(script) {
+            self.log_and_push_warn(format!("Acción {:?} en {id}: {err}", action), now);
+        }
+    }
+
+    fn token_for_module(&mut self, module_id: &str) -> String {
+        if let Some(existing) = self.module_tokens.get(module_id) {
+            return existing.clone();
+        }
+        let tok = crate::vault::crypto::random_token_hex(16);
+        self.module_tokens.insert(module_id.to_string(), tok.clone());
+        tok
+    }
+
+    fn inject_dom_scripts_for_tab(&mut self, tab_id: &str, url: &str, now: u64) {
+        if self.safe_mode {
+            return;
+        }
+        let injections = self.modules.dom_scripts_for_url(url);
+        if injections.is_empty() {
+            return;
+        }
+        for inj in injections {
+            let token = self.token_for_module(&inj.module_id);
+            let Ok(id_json) = serde_json::to_string(&inj.module_id) else {
+                continue;
+            };
+            let Ok(tok_json) = serde_json::to_string(&token) else {
+                continue;
+            };
+            let Ok(css_json) = serde_json::to_string(&inj.css) else {
+                continue;
+            };
+            let wrapper = format!(
+                "(function(){{\n\
+                  try{{\n\
+                    var __id={id_json};\n\
+                    var __tok={tok_json};\n\
+                    var __css={css_json};\n\
+                    var __key=__id+'@'+location.href;\n\
+                    window.__millmInjected=window.__millmInjected||Object.create(null);\n\
+                    if(window.__millmInjected[__key])return;\n\
+                    window.__millmInjected[__key]=true;\n\
+                    var MiLLM=(window.MiLLM&&typeof window.MiLLM.__forModule==='function')\n\
+                      ?window.MiLLM.__forModule(__id,__tok):window.MiLLM;\n\
+                    if(__css&&MiLLM&&typeof MiLLM.css==='function'){{MiLLM.css(__css,__id);}}\n\
+                    (function(MiLLM){{\n{js}\n}})(MiLLM);\n\
+                  }}catch(err){{\n\
+                    try{{if(window.MiLLM&&typeof window.MiLLM.log==='function'){{window.MiLLM.log('Error en módulo '+{id_json}+': '+String(err));}}}}catch(_){{}}\n\
+                  }}\n\
+                }})();",
+                js = inj.js
+            );
+            let eval_res = self
+                .tab_views
+                .get(tab_id)
+                .map(|wv| wv.evaluate_script(&wrapper));
+            if let Some(Err(err)) = eval_res {
+                self.log_and_push_warn(
+                    format!("Inyección dom_script «{}» falló: {err}", inj.module_id),
+                    now,
+                );
+            }
+        }
+    }
+
+    fn handle_content_nav(&mut self, ev: ContentNavEvent, now: u64) {
+        match ev {
+            ContentNavEvent::Navigating { tab_id, url } => {
+                if self.state.set_url(&tab_id, &url, None) {
+                    let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                    self.push_event(&snap, now);
+                }
+            }
+            ContentNavEvent::PageLoad {
+                tab_id,
+                finished,
+                url,
+            } => {
+                self.state.set_url(&tab_id, &url, None);
+                if finished {
+                    // Historial SQLite: omitir siempre en modo privado.
+                    let is_private = self.state.is_tab_private(&tab_id);
+                    if !is_private && is_history_url(&url) {
+                        let title = self
+                            .state
+                            .tab(&tab_id)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default();
+                        if let Some(db) = self.db.as_ref() {
+                            if let Err(err) = db.add_history(&url, &title, now as i64) {
+                                self.log_and_push_error(
+                                    format!("No se pudo guardar historial: {err}"),
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                    self.inject_dom_scripts_for_tab(&tab_id, &url, now);
+                }
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+            }
+            ContentNavEvent::TitleChanged { tab_id, title } => {
+                if self.state.set_title(&tab_id, &title) {
+                    let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                    self.push_event(&snap, now);
+                }
+            }
+        }
+    }
+
+    fn reply_sdk(&mut self, tab_id: &str, payload: serde_json::Value, now: u64) {
+        let Ok(json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let js = format!("window.__millmSdkRecv && window.__millmSdkRecv({json});");
+        let eval_res = self.tab_views.get(tab_id).map(|wv| wv.evaluate_script(&js));
+        if let Some(Err(err)) = eval_res {
+            self.log_and_push_warn(format!("Respuesta SDK a {tab_id} falló: {err}"), now);
+        }
+    }
+
+    fn verify_sdk_storage_access(&self, module_id: &str, token: &str, key: &str) -> Result<(), String> {
+        if self.safe_mode {
+            return Err("Modo Seguro activo: storage de módulos bloqueado.".to_string());
+        }
+        let expected = self.module_tokens.get(module_id).map(String::as_str);
+        if expected != Some(token) {
+            return Err("Token de capacidad de módulo inválido.".to_string());
+        }
+        if !self.modules.has_storage_permission(module_id) {
+            return Err(format!(
+                "El módulo «{module_id}» no tiene permiso activo storage:local."
+            ));
+        }
+        if key.is_empty() || key.len() > MAX_SDK_KEY_BYTES {
+            return Err(format!(
+                "La clave de storage debe medir entre 1 y {MAX_SDK_KEY_BYTES} bytes."
+            ));
+        }
+        Ok(())
+    }
+
+    fn handle_content_ipc(&mut self, tab_id: &str, raw: &str, now: u64) {
+        let Ok(msg) = serde_json::from_str::<ContentSdkMessage>(raw) else {
+            return;
+        };
+        match msg {
+            ContentSdkMessage::SdkLog { module_id, message } => {
+                let clean: String = message.chars().take(MAX_SDK_LOG_CHARS).collect();
+                let prefix = module_id.as_deref().unwrap_or(tab_id);
+                self.log_and_push_info(format!("[SDK:{prefix}] {clean}"), now);
+            }
+            ContentSdkMessage::SdkStorageGet {
+                req_id,
+                module_id,
+                token,
+                key,
+            } => match self.verify_sdk_storage_access(&module_id, &token, &key) {
+                Ok(()) => {
+                    let res = self
+                        .db
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("base de datos no disponible"))
+                        .and_then(|db| db.module_kv_get(&module_id, &key));
+                    let payload = match res {
+                        Ok(val) => serde_json::json!({ "req_id": req_id, "ok": true, "value": val }),
+                        Err(err) => {
+                            serde_json::json!({ "req_id": req_id, "ok": false, "error": err.to_string() })
+                        }
+                    };
+                    self.reply_sdk(tab_id, payload, now);
+                }
+                Err(err) => {
+                    self.log_and_push_warn(format!("[SDK] storage.get denegado: {err}"), now);
+                    self.reply_sdk(
+                        tab_id,
+                        serde_json::json!({ "req_id": req_id, "ok": false, "error": err }),
+                        now,
+                    );
+                }
+            },
+            ContentSdkMessage::SdkStorageSet {
+                req_id,
+                module_id,
+                token,
+                key,
+                value,
+            } => {
+                if value.len() > MAX_SDK_VAL_BYTES {
+                    let err = format!(
+                        "El valor supera el límite de {} KB.",
+                        MAX_SDK_VAL_BYTES / 1024
+                    );
+                    self.reply_sdk(
+                        tab_id,
+                        serde_json::json!({ "req_id": req_id, "ok": false, "error": err }),
+                        now,
+                    );
+                    return;
+                }
+                match self.verify_sdk_storage_access(&module_id, &token, &key) {
+                    Ok(()) => {
+                        let res = self
+                            .db
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("base de datos no disponible"))
+                            .and_then(|db| db.module_kv_set(&module_id, &key, &value));
+                        let payload = match res {
+                            Ok(()) => serde_json::json!({ "req_id": req_id, "ok": true }),
+                            Err(err) => {
+                                serde_json::json!({ "req_id": req_id, "ok": false, "error": err.to_string() })
+                            }
+                        };
+                        self.reply_sdk(tab_id, payload, now);
+                    }
+                    Err(err) => {
+                        self.log_and_push_warn(format!("[SDK] storage.set denegado: {err}"), now);
+                        self.reply_sdk(
+                            tab_id,
+                            serde_json::json!({ "req_id": req_id, "ok": false, "error": err }),
+                            now,
+                        );
+                    }
+                }
+            }
+            ContentSdkMessage::SdkStorageRemove {
+                req_id,
+                module_id,
+                token,
+                key,
+            } => match self.verify_sdk_storage_access(&module_id, &token, &key) {
+                Ok(()) => {
+                    let res = self
+                        .db
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("base de datos no disponible"))
+                        .and_then(|db| db.module_kv_remove(&module_id, &key));
+                    let payload = match res {
+                        Ok(removed) => {
+                            serde_json::json!({ "req_id": req_id, "ok": true, "removed": removed })
+                        }
+                        Err(err) => {
+                            serde_json::json!({ "req_id": req_id, "ok": false, "error": err.to_string() })
+                        }
+                    };
+                    self.reply_sdk(tab_id, payload, now);
+                }
+                Err(err) => {
+                    self.log_and_push_warn(format!("[SDK] storage.remove denegado: {err}"), now);
+                    self.reply_sdk(
+                        tab_id,
+                        serde_json::json!({ "req_id": req_id, "ok": false, "error": err }),
+                        now,
+                    );
+                }
+            },
+        }
+    }
+
+    fn handle_sleep_tick(&mut self, now: u64) {
+        let slept = self.state.sleep_inactive(now);
+        if slept.is_empty() {
+            return;
+        }
+        for tab_id in &slept {
+            self.tab_views.remove(tab_id);
+            self.log_and_push_info(
+                format!("Tab Sleeping: pestaña {tab_id} suspendida para liberar RAM."),
+                now,
+            );
+        }
+        let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+        self.push_event(&snap, now);
+    }
+
+    fn telemetry_status(&self, now: u64) -> TelemetryStatus {
+        let enabled = self
+            .db
+            .as_ref()
+            .is_some_and(telemetry::is_telemetry_enabled);
+        let preview = telemetry::build_sanitized_report(
+            self.safe_mode,
+            self.crash_state.rapid_exits,
+            self.modules.active_count(),
+            "engine_health_preview",
+            "Vista previa sanitizada (sin URLs, sin cookies, sin API keys).",
+            now,
+        );
+        TelemetryStatus {
+            enabled,
+            github_repo: DEFAULT_GITHUB_REPO.to_string(),
+            preview_report: preview,
+        }
+    }
+
+    fn recompose_proxy_rules(&self) -> usize {
+        let composed = if self.safe_mode {
+            self.base_rules.clone()
+        } else {
+            self.base_rules.extended_with(&self.modules.active_net_rules())
+        };
+        let total = composed.len();
+        match self.rules.write() {
+            Ok(mut guard) => *guard = composed,
+            Err(poisoned) => *poisoned.into_inner() = composed,
+        }
+        total
+    }
+
+    fn handle_chrome_ipc(&mut self, raw: &str, now: u64) {
+        let message: UiMessage = match ipc::parse(raw) {
+            Ok(message) => message,
+            Err(err) => {
+                self.push_event(
+                    &CoreEvent::Error {
+                        message: format!("Mensaje IPC inválido: {err}"),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+
+        // 1) Layout multi-WebView
+        if let UiMessage::SetLayout {
+            top,
+            bottom,
+            content_visible,
+        } = message
+        {
+            self.layout = ChromeLayout {
+                top: top.max(0.0),
+                bottom: bottom.max(0.0),
+                content_visible,
+            };
+            self.sync_tab_views();
+            return;
+        }
+
+        // 2) Motor de módulos (Fase 3)
+        if modules::is_module_message(&message) {
+            let blocked_by_safe_mode = self.safe_mode
+                && matches!(
+                    &message,
+                    UiMessage::InstallModule { .. }
+                        | UiMessage::PromoteModule { .. }
+                        | UiMessage::RollbackModule { .. }
+                        | UiMessage::SetModuleEnabled { enabled: true, .. }
+                );
+            let events = if blocked_by_safe_mode {
+                let entry = self.console.warn(
+                    "Modo Seguro activo: no se pueden instalar ni activar módulos en esta sesión.",
+                    now,
+                );
+                vec![
+                    CoreEvent::Log { entry },
+                    CoreEvent::ModuleError {
+                        message: "Modo Seguro activo: reiniciá el navegador normalmente para instalar o activar módulos.".to_string(),
+                    },
+                    CoreEvent::ModulesSnapshot {
+                        modules: self.modules.views(),
+                    },
+                ]
+            } else if let Some(db) = self.db.as_ref() {
+                let mut mctx = ModuleHandleCtx {
+                    db,
+                    console: &mut self.console,
+                    now,
+                    rules: &self.rules,
+                    base: &self.base_rules,
+                    proxy_addr: self.proxy_addr_str.as_deref(),
+                };
+                modules::handle(message, &mut self.modules, &mut mctx)
+            } else {
+                vec![CoreEvent::ModuleError {
+                    message: "Base SQLite no disponible.".to_string(),
+                }]
+            };
+            for ev in &events {
+                self.push_event(ev, now);
+            }
+            return;
+        }
+
+        // 3) Fases 4 y 5 + historial/descargas
+        match message {
+            UiMessage::GetHistory => {
+                let items = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.recent_history(50).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(url, title, visited_at)| HistoryItemView {
+                        url,
+                        title,
+                        visited_at,
+                    })
+                    .collect();
+                self.push_event(&CoreEvent::HistoryList { items }, now);
+            }
+            UiMessage::ClearHistory => {
+                if let Some(db) = self.db.as_ref() {
+                    match db.clear_history() {
+                        Ok(n) => {
+                            self.log_and_push_info(
+                                format!("Historial limpiado ({n} entradas eliminadas)."),
+                                now,
+                            );
+                            self.push_event(&CoreEvent::HistoryList { items: Vec::new() }, now);
+                        }
+                        Err(err) => {
+                            self.log_and_push_error(
+                                format!("Error limpiando historial: {err}"),
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
+            UiMessage::ListDownloads => {
+                let items = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.list_downloads(50).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, url, file_path, state)| DownloadItemView {
+                        id,
+                        url,
+                        file_path,
+                        state,
+                    })
+                    .collect();
+                self.push_event(&CoreEvent::DownloadsList { items }, now);
+            }
+            UiMessage::VaultStatus => {
+                let status = self.vault.status_view();
+                self.push_event(&CoreEvent::VaultStatus { status }, now);
+            }
+            UiMessage::VaultUnlock { passphrase } => match self.vault.unlock_or_create(&passphrase) {
+                Ok(status) => {
+                    self.log_and_push_info("Bóveda desbloqueada (AES-256-GCM + Argon2id).", now);
+                    self.push_event(&CoreEvent::VaultStatus { status }, now);
+                }
+                Err(err) => {
+                    self.log_and_push_warn(format!("Bóveda: {err}"), now);
+                    self.push_event(
+                        &CoreEvent::VaultError {
+                            message: err.to_string(),
+                        },
+                        now,
+                    );
+                }
+            },
+            UiMessage::VaultLock => {
+                self.vault.lock();
+                let status = self.vault.status_view();
+                self.log_and_push_info("Bóveda bloqueada (claves limpiadas de RAM).", now);
+                self.push_event(&CoreEvent::VaultStatus { status }, now);
+            }
+            UiMessage::VaultSaveProfile {
+                id,
+                provider,
+                endpoint,
+                model,
+                api_key,
+            } => {
+                match self
+                    .vault
+                    .upsert_profile(&id, &provider, &endpoint, &model, api_key.as_deref())
+                {
+                    Ok(status) => {
+                        self.log_and_push_info(
+                            format!("Perfil IA «{id}» guardado en la bóveda cifrada."),
+                            now,
+                        );
+                        self.push_event(&CoreEvent::VaultStatus { status }, now);
+                    }
+                    Err(err) => {
+                        self.log_and_push_warn(format!("Bóveda: {err}"), now);
+                        self.push_event(
+                            &CoreEvent::VaultError {
+                                message: err.to_string(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::VaultDeleteProfile { id } => match self.vault.delete_profile(&id) {
+                Ok(status) => {
+                    self.log_and_push_info(format!("Perfil IA «{id}» eliminado de la bóveda."), now);
+                    self.push_event(&CoreEvent::VaultStatus { status }, now);
+                }
+                Err(err) => {
+                    self.push_event(
+                        &CoreEvent::VaultError {
+                            message: err.to_string(),
+                        },
+                        now,
+                    );
+                }
+            },
+            UiMessage::AiGenerateModule {
+                profile_id,
+                endpoint,
+                model,
+                prompt,
+            } => {
+                if self.safe_mode {
+                    self.push_event(
+                        &CoreEvent::AiGenerateStatus {
+                            ok: false,
+                            message: "Modo Seguro activo: generador de módulos deshabilitado.".to_string(),
+                            manifest_json: None,
+                        },
+                        now,
+                    );
+                    return;
+                }
+                let resolved_cfg: Result<AiRequestConfig, String> =
+                    if let Some(pid) = profile_id.filter(|s| !s.trim().is_empty()) {
+                        self.vault
+                            .resolve_profile(pid.trim())
+                            .map(|p| AiRequestConfig {
+                                endpoint: p.endpoint,
+                                model: p.model,
+                                api_key: p.api_key,
+                            })
+                            .map_err(|e| e.to_string())
+                    } else if let (Some(ep), Some(m)) = (endpoint, model) {
+                        Ok(AiRequestConfig {
+                            endpoint: ep,
+                            model: m,
+                            api_key: None,
+                        })
+                    } else {
+                        Err("Seleccioná un perfil de la Bóveda o indicá un endpoint local (p. ej. MiLLM Studio :7860 / Ollama) y modelo.".to_string())
+                    };
+
+                match resolved_cfg {
+                    Ok(cfg) => {
+                        self.log_and_push_info(
+                            format!("Generando módulo con IA ({} · {})...", cfg.model, cfg.endpoint),
+                            now,
+                        );
+                        let tx = self.ai_tx.clone();
+                        let wake = self.event_proxy.clone();
+                        self.runtime.handle().spawn(async move {
+                            let res = ai_client::generate_module(&cfg, &prompt)
+                                .await
+                                .map_err(|e| e.to_string());
+                            if tx.send(res).is_ok() {
+                                let _ = wake.send_event(UserEvent::AiResult);
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            &CoreEvent::AiGenerateStatus {
+                                ok: false,
+                                message: err,
+                                manifest_json: None,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::BackupExport { path, passphrase } => {
+                let target = if path.trim().is_empty() {
+                    self.data_dir
+                        .join(format!("millm-backup-{now}.millm-backup.enc"))
+                } else {
+                    PathBuf::from(path.trim())
+                };
+                let res = self
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("base SQLite no disponible"))
+                    .and_then(|db| {
+                        backup::export_encrypted(db, &self.data_dir, &target, &passphrase, now)
+                    });
+                match res {
+                    Ok(summary) => {
+                        self.log_and_push_info(
+                            format!(
+                                "Backup cifrado exportado en {} ({} módulos, {} bytes DB).",
+                                summary.path, summary.modules_count, summary.db_bytes
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::BackupStatus {
+                                ok: true,
+                                message: format!("Respaldo cifrado guardado en {}", summary.path),
+                                summary: Some(Box::new(summary)),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.log_and_push_error(format!("Error exportando backup: {err}"), now);
+                        self.push_event(
+                            &CoreEvent::BackupStatus {
+                                ok: false,
+                                message: format!("No se pudo exportar: {err}"),
+                                summary: None,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::BackupImport { path, passphrase } => {
+                let src = PathBuf::from(path.trim());
+                let db_path = self.data_dir.join("millm-browser.sqlite3");
+                // Cerrar conexión SQLite antes de reemplazar el archivo (crítico en Windows).
+                self.db = None;
+                let import_res = backup::import_encrypted(&src, &self.data_dir, &passphrase);
+                match Db::open(&db_path) {
+                    Ok(reopened) => self.db = Some(reopened),
+                    Err(err) => {
+                        self.log_and_push_error(
+                            format!("Error reabriendo SQLite tras importación: {err}"),
+                            now,
+                        );
+                    }
+                }
+                match import_res {
+                    Ok(summary) => {
+                        let (new_base, rules_err) = RulesEngine::load(&self.data_dir);
+                        if let Some(w) = rules_err {
+                            self.log_and_push_warn(w, now);
+                        }
+                        self.base_rules = new_base;
+                        if let Some(db) = self.db.as_ref() {
+                            let warns = self.modules.reload_from_disk(db);
+                            for w in warns {
+                                self.log_and_push_warn(w, now);
+                            }
+                            if self.safe_mode {
+                                self.modules.disable_all_in_memory();
+                            }
+                        }
+                        let total_rules = self.recompose_proxy_rules();
+                        self.log_and_push_info(
+                            format!(
+                                "Perfil restaurado desde {} ({} módulos).",
+                                summary.path, summary.modules_count
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::BackupStatus {
+                                ok: true,
+                                message: format!(
+                                    "Perfil restaurado correctamente ({} módulos).",
+                                    summary.modules_count
+                                ),
+                                summary: Some(Box::new(summary)),
+                            },
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::ModulesSnapshot {
+                                modules: self.modules.views(),
+                            },
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::UiWidgets {
+                                widgets: self.modules.active_widgets(),
+                            },
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::ProxyInfo {
+                                address: self
+                                    .proxy_addr_str
+                                    .clone()
+                                    .unwrap_or_else(|| "desactivado".to_string()),
+                                rules: total_rules,
+                            },
+                            now,
+                        );
+                        let tstat = self.telemetry_status(now);
+                        self.push_event(
+                            &CoreEvent::TelemetryStatus {
+                                status: Box::new(tstat),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.log_and_push_error(format!("Error importando backup: {err}"), now);
+                        self.push_event(
+                            &CoreEvent::BackupStatus {
+                                ok: false,
+                                message: format!("No se pudo restaurar: {err}"),
+                                summary: None,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::WasmList => {
+                self.push_event(
+                    &CoreEvent::WasmSnapshot {
+                        modules: self.wasm_registry.views(),
+                    },
+                    now,
+                );
+            }
+            UiMessage::WasmRegister {
+                module_id,
+                source,
+                is_base64,
+            } => {
+                if self.safe_mode {
+                    self.push_event(
+                        &CoreEvent::WasmError {
+                            message: "Modo Seguro activo: registro WASM deshabilitado.".to_string(),
+                        },
+                        now,
+                    );
+                    return;
+                }
+                let bytes_res: Result<Vec<u8>, String> = if is_base64 {
+                    STANDARD
+                        .decode(source.trim())
+                        .map_err(|e| format!("Base64 WASM inválido: {e}"))
+                } else {
+                    Ok(source.into_bytes())
+                };
+                match bytes_res.and_then(|b| self.wasm_registry.register_source(module_id.trim(), &b)) {
+                    Ok(view) => {
+                        self.log_and_push_info(
+                            format!(
+                                "Módulo WASM «{}» registrado en cuarentena (Trial · {} bytes).",
+                                view.id, view.source_bytes
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::WasmSnapshot {
+                                modules: self.wasm_registry.views(),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.log_and_push_warn(format!("[WASM] {err}"), now);
+                        self.push_event(&CoreEvent::WasmError { message: err }, now);
+                    }
+                }
+            }
+            UiMessage::WasmRun {
+                module_id,
+                max_fuel,
+                max_memory_mb,
+                timeout_ms,
+            } => {
+                if self.safe_mode {
+                    self.push_event(
+                        &CoreEvent::WasmError {
+                            message: "Modo Seguro activo: ejecución WASM bloqueada.".to_string(),
+                        },
+                        now,
+                    );
+                    return;
+                }
+                let source = match self.wasm_registry.read_source(&module_id) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.push_event(&CoreEvent::WasmError { message: err }, now);
+                        return;
+                    }
+                };
+                let mut limits = self.wasm_registry.limits_for(&module_id, None);
+                if let Some(f) = max_fuel {
+                    limits.max_fuel = f;
+                }
+                if let Some(mb) = max_memory_mb {
+                    limits.max_memory_bytes = (mb as usize).saturating_mul(1024 * 1024);
+                }
+                if let Some(ms) = timeout_ms {
+                    limits.timeout_ms = ms;
+                }
+                let limits = limits.clamped();
+                self.log_and_push_info(
+                    format!(
+                        "[Watchdog] Ejecutando WASM «{module_id}» (fuel={}, RAM={} KiB, timeout={} ms)...",
+                        limits.max_fuel,
+                        limits.max_memory_bytes / 1024,
+                        limits.timeout_ms
+                    ),
+                    now,
+                );
+                let tx = self.wasm_tx.clone();
+                let wake = self.event_proxy.clone();
+                self.runtime.handle().spawn_blocking(move || {
+                    let report = sandbox::run_sandboxed(&module_id, &source, limits);
+                    if tx.send(report).is_ok() {
+                        let _ = wake.send_event(UserEvent::WasmResult);
+                    }
+                });
+            }
+            UiMessage::WasmPromote { module_id } => match self.wasm_registry.promote(&module_id) {
+                Ok(_) => {
+                    self.log_and_push_info(
+                        format!("Módulo WASM «{module_id}» promovido a Trusted."),
+                        now,
+                    );
+                    self.push_event(
+                        &CoreEvent::WasmSnapshot {
+                            modules: self.wasm_registry.views(),
+                        },
+                        now,
+                    );
+                }
+                Err(err) => {
+                    self.log_and_push_warn(format!("[WASM] {err}"), now);
+                    self.push_event(&CoreEvent::WasmError { message: err }, now);
+                }
+            },
+            UiMessage::WasmRemove { module_id } => match self.wasm_registry.remove(&module_id) {
+                Ok(()) => {
+                    self.log_and_push_info(format!("Módulo WASM «{module_id}» eliminado."), now);
+                    self.push_event(
+                        &CoreEvent::WasmSnapshot {
+                            modules: self.wasm_registry.views(),
+                        },
+                        now,
+                    );
+                }
+                Err(err) => {
+                    self.push_event(&CoreEvent::WasmError { message: err }, now);
+                }
+            },
+            UiMessage::TelemetryGet => {
+                let status = self.telemetry_status(now);
+                self.push_event(
+                    &CoreEvent::TelemetryStatus {
+                        status: Box::new(status),
+                    },
+                    now,
+                );
+            }
+            UiMessage::TelemetrySet { enabled } => {
+                if let Some(db) = self.db.as_ref() {
+                    if let Err(err) = telemetry::set_telemetry_enabled(db, enabled) {
+                        self.log_and_push_error(
+                            format!("No se pudo guardar telemetría: {err}"),
+                            now,
+                        );
+                    } else {
+                        self.log_and_push_info(
+                            format!(
+                                "Telemetría sanitizada opt-in: {}",
+                                if enabled { "ACTIVADA" } else { "DESACTIVADA" }
+                            ),
+                            now,
+                        );
+                    }
+                }
+                let status = self.telemetry_status(now);
+                self.push_event(
+                    &CoreEvent::TelemetryStatus {
+                        status: Box::new(status),
+                    },
+                    now,
+                );
+            }
+            UiMessage::SuggestFeature {
+                title,
+                description,
+                open_tab,
+            } => {
+                let link =
+                    telemetry::build_feature_suggestion(DEFAULT_GITHUB_REPO, &title, &description);
+                if open_tab {
+                    let tab = self.state.new_tab(link.url.clone(), now);
+                    self.navigate_tab_webview(&tab.id, &link.url, now);
+                    let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                    self.push_event(&snap, now);
+                }
+                self.log_and_push_info(
+                    "Sugerencia de función lista (GitHub Issue prellenado).",
+                    now,
+                );
+                self.push_event(
+                    &CoreEvent::FeedbackReady {
+                        link: Box::new(link),
+                    },
+                    now,
+                );
+            }
+            UiMessage::OpenCrashReport => {
+                let status = self.telemetry_status(now);
+                if !status.enabled {
+                    self.log_and_push_warn(
+                        "La telemetría opt-in está desactivada. Activala primero si deseás preparar un reporte sanitizado.",
+                        now,
+                    );
+                    self.push_event(
+                        &CoreEvent::TelemetryStatus {
+                            status: Box::new(status),
+                        },
+                        now,
+                    );
+                    return;
+                }
+                let link =
+                    telemetry::build_crash_report_link(&status.github_repo, &status.preview_report);
+                let tab = self.state.new_tab(link.url.clone(), now);
+                self.navigate_tab_webview(&tab.id, &link.url, now);
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+                self.push_event(
+                    &CoreEvent::FeedbackReady {
+                        link: Box::new(link),
+                    },
+                    now,
+                );
+            }
+            // 4) Core Shell (pestañas, navegación, Tab Sleeping, modo privado)
+            other => {
+                let closed_tab_id = match &other {
+                    UiMessage::CloseTab { tab_id } => Some(tab_id.clone()),
+                    UiMessage::SleepTab { tab_id } => Some(tab_id.clone()),
+                    _ => None,
+                };
+                let persist_sleep = match &other {
+                    UiMessage::SetSleepTimeout { seconds } => Some((*seconds).clamp(30, 7_200)),
+                    _ => None,
+                };
+
+                let ctx = DispatchContext {
+                    safe_mode: self.safe_mode,
+                    version: env!("CARGO_PKG_VERSION"),
+                    now,
+                    proxy_addr: self.proxy_addr_str.as_deref(),
+                    proxy_rules: rules_len(&self.rules),
+                };
+                let events = ipc::dispatch(other, &mut self.state, &mut self.console, ctx);
+
+                if let Some(secs) = persist_sleep {
+                    if let Some(db) = self.db.as_ref() {
+                        let _ = db.set_setting("sleep_after_secs", &secs.to_string());
+                    }
+                }
+                if let Some(tid) = closed_tab_id {
+                    self.tab_views.remove(&tid);
+                }
+
+                for ev in &events {
+                    match ev {
+                        CoreEvent::Navigate { tab_id, url } => {
+                            self.navigate_tab_webview(tab_id, url, now);
+                        }
+                        CoreEvent::ShellAction { tab_id, action } => {
+                            self.run_shell_action(tab_id.as_deref(), action, now);
+                        }
+                        _ => {}
+                    }
+                    self.push_event(ev, now);
+                }
+                self.sync_tab_views();
+            }
+        }
+    }
+
+    fn handle_ai_result(&mut self, res: Result<GeneratedModule, String>, now: u64) {
+        match res {
+            Ok(generated) => {
+                let install_res = self
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| "Base SQLite no disponible.".to_string())
+                    .and_then(|db| self.modules.install(db, &generated.pretty_json, now));
+                match install_res {
+                    Ok(view) => {
+                        self.log_and_push_info(
+                            format!(
+                                "IA generó e instaló «{}» {} en cuarentena (Trial). Revisá y confirmá permisos para activarlo.",
+                                view.name, view.version
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::AiGenerateStatus {
+                                ok: true,
+                                message: format!(
+                                    "Módulo «{}» instalado en cuarentena (Trial).",
+                                    view.name
+                                ),
+                                manifest_json: Some(generated.pretty_json),
+                            },
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::ModulesSnapshot {
+                                modules: self.modules.views(),
+                            },
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::UiWidgets {
+                                widgets: self.modules.active_widgets(),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.log_and_push_warn(
+                            format!(
+                                "Módulo «{}» ({}) generado por IA pero no instalado: {err}",
+                                generated.manifest.id, generated.manifest.version
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::AiGenerateStatus {
+                                ok: false,
+                                message: err,
+                                manifest_json: Some(generated.pretty_json),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                self.log_and_push_error(format!("Generador IA: {err}"), now);
+                self.push_event(
+                    &CoreEvent::AiGenerateStatus {
+                        ok: false,
+                        message: err,
+                        manifest_json: None,
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    fn handle_wasm_result(&mut self, report: SandboxRunReport, now: u64) {
+        if let Err(err) = self.wasm_registry.record_report(&report) {
+            self.log_and_push_warn(format!("[WASM] Error guardando reporte: {err}"), now);
+        }
+        for line in &report.logs {
+            self.log_and_push_info(format!("[WASM:{}] {line}", report.module_id), now);
+        }
+        match report.verdict {
+            SandboxVerdict::Passed => {
+                self.log_and_push_info(
+                    format!(
+                        "[Watchdog] WASM «{}» OK (ret={:?}, fuel={}/{}, {} ms). Listo para Trusted.",
+                        report.module_id,
+                        report.return_code,
+                        report.fuel_consumed,
+                        report.fuel_limit,
+                        report.elapsed_ms
+                    ),
+                    now,
+                );
+            }
+            SandboxVerdict::Killed => {
+                let reason = report
+                    .kill_summary
+                    .as_deref()
+                    .unwrap_or("violación de sandbox");
+                self.log_and_push_warn(
+                    format!(
+                        "[Watchdog] WASM «{}» DETENIDO: {reason} (fuel={}/{}, {} ms). El navegador sigue intacto.",
+                        report.module_id,
+                        report.fuel_consumed,
+                        report.fuel_limit,
+                        report.elapsed_ms
+                    ),
+                    now,
+                );
+            }
+        }
+        self.push_event(
+            &CoreEvent::WasmRunReport {
+                report: Box::new(report),
+            },
+            now,
+        );
+        self.push_event(
+            &CoreEvent::WasmSnapshot {
+                modules: self.wasm_registry.views(),
+            },
+            now,
+        );
+    }
+}
+
+fn save_clean_exit(data_dir: &Path, crash_state: &CrashState) {
+    let now = crate::core::now_unix();
+    let final_state = safe_mode::mark_clean_exit(crash_state, now);
+    if let Err(err) = safe_mode::save_state(data_dir, &final_state) {
+        eprintln!("MiLLM Browser: no se pudo guardar el estado de salida: {err}");
+    }
+}
+
+/// Crea la ventana + Chrome WebView + subsistemas Fases 1–5 y corre el event loop.
+pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
+    let InitialPayload {
+        mut state,
+        mut console,
+        db,
+        data_dir,
+        crash_state,
+        safe_mode,
+        start_url,
+    } = payload;
+
+    let now = crate::core::now_unix();
+    if state.tabs().is_empty() {
+        let initial = start_url
+            .as_deref()
+            .and_then(ipc::normalize_navigation)
+            .unwrap_or_default();
+        state.new_tab(initial, now);
+    }
+
+    // --- Reglas base + Motor de módulos (Fase 3) ---
+    let (base_rules, rules_err) = RulesEngine::load(&data_dir);
+    if let Some(err) = rules_err {
+        console.warn(err, now);
+    }
+    let base_count = base_rules.len();
+
+    let (mut modules, mod_warnings) = ModuleManager::new(data_dir.clone(), &db);
+    for warning in mod_warnings {
+        console.warn(warning, now);
+    }
+    if safe_mode {
+        modules.disable_all_in_memory();
+        console.warn(
+            "Modo Seguro: los módulos no se aplican en esta sesión. Podés desactivarlos o quitarlos desde Ajustes → Módulos.",
+            now,
+        );
+    }
+    let installed = modules.views().len();
+    let module_rules = modules.active_net_rules().len();
+    let module_widgets = modules.active_widgets().len();
+    let initial_rules = if safe_mode {
+        base_rules.clone()
+    } else {
+        base_rules.extended_with(&modules.active_net_rules())
+    };
+    let rules = Arc::new(RwLock::new(initial_rules));
+    console.info(
+        format!(
+            "Módulos: {installed} instalados · activos: reglas {module_rules}, widgets {module_widgets} · net_rules totales: {}",
+            rules_len(&rules)
+        ),
+        now,
+    );
+
+    // --- Runtime Tokio liviano compartido (2 workers para PCs de 2–4 GB RAM) ---
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("no se pudo crear el runtime Tokio")?;
+
+    // --- Event loop con eventos de usuario ---
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let event_proxy = event_loop.create_proxy();
+
+    // --- Proxy local (127.0.0.1, puerto libre) ---
+    let (proxy_tx, proxy_rx) = mpsc::channel::<ProxyEvent>();
+    let proxy_addr: Option<SocketAddr> = match proxy::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+        Ok(std_listener) => {
+            let local = std_listener.local_addr().ok();
+            let rules_for_proxy = Arc::clone(&rules);
+            let wake = event_proxy.clone();
+            runtime.handle().spawn(async move {
+                let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<ProxyEvent>();
+                let forward = tokio::spawn(async move {
+                    while let Some(ev) = tok_rx.recv().await {
+                        if proxy_tx.send(ev).is_err() {
+                            break;
+                        }
+                        let _ = wake.send_event(UserEvent::Proxy);
+                    }
+                });
+                proxy::serve(std_listener, rules_for_proxy, tok_tx).await;
+                forward.abort();
+            });
+            local
+        }
+        Err(err) => {
+            console.warn(format!("Proxy local no disponible: {err}"), now);
+            None
+        }
+    };
+    let proxy_addr_str = proxy_addr.map(|addr| addr.to_string());
+    match &proxy_addr_str {
+        Some(addr) => console.info(
+            format!(
+                "Proxy local en {addr} · reglas net_rules: {} (base {base_count} + módulos {module_rules})",
+                rules_len(&rules)
+            ),
+            now,
+        ),
+        None => console.warn(
+            "Proxy local desactivado: las reglas net_rules no se aplican.",
+            now,
+        ),
+    }
+
+    // --- Ventana nativa + WebViewHost ---
+    let window = WindowBuilder::new()
+        .with_title("MiLLM Browser")
+        .with_inner_size(TaoLogicalSize::new(1200.0, 820.0))
+        .with_min_inner_size(TaoLogicalSize::new(720.0, 480.0))
+        .build(&event_loop)
+        .context("no se pudo crear la ventana nativa (tao)")?;
+    let host = WebViewHost::new(window)?;
+    let initial_size = host.logical_size();
+
+    // --- WebView del Chrome UI (SIN PAGE_SDK) ---
+    let (chrome_ipc_tx, chrome_ipc_rx) = mpsc::channel::<String>();
+    let chrome_wake = event_proxy.clone();
+
+    let chrome_builder = WebViewBuilder::new()
+        .with_html(chrome_html())
+        .with_bounds(full_rect(initial_size.0, initial_size.1))
+        .with_visible(true)
+        .with_devtools(cfg!(debug_assertions))
+        .with_clipboard(true)
+        .with_ipc_handler(move |req| {
+            let body = req.body().clone();
+            if chrome_ipc_tx.send(body).is_ok() {
+                let _ = chrome_wake.send_event(UserEvent::ChromeIpc);
+            }
+        });
+    let chrome_webview = host
+        .build_child(chrome_builder)
+        .map_err(|err| anyhow::anyhow!("no se pudo crear el WebView del Chrome (wry): {err}"))?;
+
+    let (content_ipc_tx, content_ipc_rx) = mpsc::channel::<(String, String)>();
+    let (content_nav_tx, content_nav_rx) = mpsc::channel::<ContentNavEvent>();
+    let (ai_tx, ai_rx) = mpsc::channel::<Result<GeneratedModule, String>>();
+    let (wasm_tx, wasm_rx) = mpsc::channel::<SandboxRunReport>();
+
+    let vault = Vault::new(data_dir.clone());
+    let wasm_registry = SandboxRegistry::load(data_dir.clone());
+
+    console.info(
+        "MiLLM Browser listo (Fases 1–5): Multi-WebView, Tab Sleeping, Proxy net_rules, SDK window.MiLLM, Módulos, Bóveda AES-256-GCM, Cliente IA, Backup cifrado y Sandbox WASM.",
+        now,
+    );
+
+    let mut shell = BrowserShell {
+        host,
+        chrome_webview,
+        tab_views: HashMap::new(),
+        layout: ChromeLayout::default(),
+        win_size: initial_size,
+        state,
+        console,
+        db: Some(db),
+        data_dir,
+        crash_state,
+        safe_mode,
+        base_rules,
+        rules,
+        proxy_addr,
+        proxy_addr_str,
+        modules,
+        module_tokens: HashMap::new(),
+        vault,
+        wasm_registry,
+        runtime,
+        event_proxy,
+        content_ipc_tx,
+        content_nav_tx,
+        ai_tx,
+        wasm_tx,
+    };
+
+    // Si vino una URL por CLI, cargar su WebView hijo desde el arranque.
+    shell.sync_tab_views();
+
+    let mut next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
+
+    // `run` no retorna: el bucle termina con ControlFlow::Exit al cerrar la ventana.
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = ControlFlow::WaitUntil(next_sleep_check);
+
+        match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                let now = crate::core::now_unix();
+                shell.handle_sleep_tick(now);
+                next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
+                *control_flow = ControlFlow::WaitUntil(next_sleep_check);
+            }
+            Event::UserEvent(UserEvent::ChromeIpc) => {
+                while let Ok(raw) = chrome_ipc_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_chrome_ipc(&raw, now);
+                }
+            }
+            Event::UserEvent(UserEvent::ContentIpc) => {
+                while let Ok((tab_id, raw)) = content_ipc_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_content_ipc(&tab_id, &raw, now);
+                }
+            }
+            Event::UserEvent(UserEvent::ContentNav) => {
+                while let Ok(nav_ev) = content_nav_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_content_nav(nav_ev, now);
+                }
+            }
+            Event::UserEvent(UserEvent::Proxy) => {
+                while let Ok(ev) = proxy_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    let core_ev = proxy_event_to_log(ev, now, &mut shell.console);
+                    shell.push_event(&core_ev, now);
+                }
+            }
+            Event::UserEvent(UserEvent::AiResult) => {
+                while let Ok(res) = ai_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_ai_result(res, now);
+                }
+            }
+            Event::UserEvent(UserEvent::WasmResult) => {
+                while let Ok(report) = wasm_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_wasm_result(report, now);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(new_size),
+                ..
+            } => {
+                let (w, h) = shell
+                    .host
+                    .logical_from_physical(new_size.width, new_size.height);
+                shell.resize_all(w, h);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                let (w, h) = shell.host.logical_size();
+                shell.resize_all(w, h);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                shell.tab_views.clear();
+                shell.vault.lock();
+                save_clean_exit(&shell.data_dir, &shell.crash_state);
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}

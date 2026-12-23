@@ -1,0 +1,13 @@
+/target
+/dist
+**/*.rs.bk
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.millm-backup.enc
+vault.millm.enc
+safe_mode_state.json
+.DS_Store
+MiLLM-browser.icono.png
+motivacion.txt

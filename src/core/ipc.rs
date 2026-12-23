@@ -1,0 +1,653 @@
+//! Contrato IPC entre la Chrome UI (HTML/JS) y el núcleo en Rust (Fases 1–5).
+//!
+//! - UI -> Rust: [`UiMessage`] (JSON con `"type"`).
+//! - Rust -> UI: [`CoreEvent`] (JSON con `"event"`), enviado con
+//!   `window.__millmRecv(json)` mediante `WebView::evaluate_script`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::app_state::{AppState, TabView, NEW_TAB_URL};
+use crate::core::console::{Console, LogEntry};
+use crate::modules::manager::{ModuleView, WidgetView};
+use crate::sandbox::{SandboxRunReport, WasmModuleView};
+use crate::storage::backup::BackupSummary;
+use crate::telemetry::{FeedbackLink, TelemetryStatus};
+use crate::vault::VaultStatusView;
+
+/// Mensajes que la interfaz del Chrome envía al núcleo.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiMessage {
+    GetState,
+    Ping,
+    GetProxyInfo,
+    /// Sincroniza el rectángulo disponible para el WebView de contenido hijo.
+    SetLayout {
+        top: f64,
+        bottom: f64,
+        content_visible: bool,
+    },
+    // --- Pestañas y navegación (Fase 1) ---
+    NewTab {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    CloseTab {
+        tab_id: String,
+    },
+    ActivateTab {
+        tab_id: String,
+    },
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    SleepTab {
+        tab_id: String,
+    },
+    WakeTab {
+        tab_id: String,
+    },
+    TogglePrivate,
+    SetSleepTimeout {
+        seconds: u64,
+    },
+    Log {
+        message: String,
+    },
+    // --- Historial y descargas (SQLite) ---
+    GetHistory,
+    ClearHistory,
+    ListDownloads,
+    // --- Módulos (Fase 3) ---
+    ListModules,
+    InstallModule {
+        manifest_json: String,
+    },
+    SetModuleEnabled {
+        module_id: String,
+        enabled: bool,
+    },
+    PromoteModule {
+        module_id: String,
+    },
+    RollbackModule {
+        module_id: String,
+    },
+    RemoveModule {
+        module_id: String,
+    },
+    GetPromptGuide,
+    // --- Bóveda cifrada (Fase 4) ---
+    VaultStatus,
+    VaultUnlock {
+        passphrase: String,
+    },
+    VaultLock,
+    VaultSaveProfile {
+        id: String,
+        provider: String,
+        endpoint: String,
+        model: String,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    VaultDeleteProfile {
+        id: String,
+    },
+    // --- Generador de módulos con IA (Fase 4) ---
+    AiGenerateModule {
+        #[serde(default)]
+        profile_id: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        prompt: String,
+    },
+    // --- Backup cifrado del perfil (Fase 4) ---
+    BackupExport {
+        path: String,
+        passphrase: String,
+    },
+    BackupImport {
+        path: String,
+        passphrase: String,
+    },
+    // --- Sandbox WASM + Watchdog (Fase 5) ---
+    WasmList,
+    WasmRegister {
+        module_id: String,
+        /// Código `.wat` en texto o `.wasm` en Base64 (`is_base64: true`).
+        source: String,
+        #[serde(default)]
+        is_base64: bool,
+    },
+    WasmRun {
+        module_id: String,
+        #[serde(default)]
+        max_fuel: Option<u64>,
+        #[serde(default)]
+        max_memory_mb: Option<u32>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    WasmPromote {
+        module_id: String,
+    },
+    WasmRemove {
+        module_id: String,
+    },
+    // --- Telemetría opt-in y feedback (Fase 5) ---
+    TelemetryGet,
+    TelemetrySet {
+        enabled: bool,
+    },
+    SuggestFeature {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        open_tab: bool,
+    },
+    OpenCrashReport,
+}
+
+/// Acciones que el shell (WebViews de contenido) ejecuta sobre la pestaña activa.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellAction {
+    Back,
+    Forward,
+    Reload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryItemView {
+    pub url: String,
+    pub title: String,
+    pub visited_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadItemView {
+    pub id: i64,
+    pub url: String,
+    pub file_path: String,
+    pub state: String,
+}
+
+/// Eventos que el núcleo envía a la interfaz del Chrome.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CoreEvent {
+    StateSnapshot {
+        tabs: Vec<TabView>,
+        active_tab: Option<String>,
+        private_mode: bool,
+        safe_mode: bool,
+        sleep_after_secs: u64,
+    },
+    Navigate {
+        tab_id: String,
+        url: String,
+    },
+    ShellAction {
+        tab_id: Option<String>,
+        action: ShellAction,
+    },
+    Log {
+        entry: LogEntry,
+    },
+    Logs {
+        entries: Vec<LogEntry>,
+    },
+    Pong {
+        version: String,
+    },
+    ProxyInfo {
+        address: String,
+        rules: usize,
+    },
+    HistoryList {
+        items: Vec<HistoryItemView>,
+    },
+    DownloadsList {
+        items: Vec<DownloadItemView>,
+    },
+    ModulesSnapshot {
+        modules: Vec<ModuleView>,
+    },
+    UiWidgets {
+        widgets: Vec<WidgetView>,
+    },
+    ModuleError {
+        message: String,
+    },
+    PromptGuide {
+        text: String,
+    },
+    VaultStatus {
+        status: VaultStatusView,
+    },
+    VaultError {
+        message: String,
+    },
+    AiGenerateStatus {
+        ok: bool,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        manifest_json: Option<String>,
+    },
+    BackupStatus {
+        ok: bool,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<Box<BackupSummary>>,
+    },
+    WasmSnapshot {
+        modules: Vec<WasmModuleView>,
+    },
+    WasmRunReport {
+        report: Box<SandboxRunReport>,
+    },
+    WasmError {
+        message: String,
+    },
+    TelemetryStatus {
+        status: Box<TelemetryStatus>,
+    },
+    FeedbackReady {
+        link: Box<FeedbackLink>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub struct DispatchContext<'a> {
+    pub safe_mode: bool,
+    pub version: &'a str,
+    pub now: u64,
+    /// Dirección del proxy local (`None` si no se pudo iniciar).
+    pub proxy_addr: Option<&'a str>,
+    /// Cantidad de reglas `net_rules` activas.
+    pub proxy_rules: usize,
+}
+
+pub fn parse(raw: &str) -> Result<UiMessage, serde_json::Error> {
+    serde_json::from_str(raw)
+}
+
+pub fn snapshot_event(state: &AppState, safe_mode: bool) -> CoreEvent {
+    CoreEvent::StateSnapshot {
+        tabs: state.snapshot(),
+        active_tab: state.active_tab_id().map(str::to_string),
+        private_mode: state.private_mode(),
+        safe_mode,
+        sleep_after_secs: state.sleep_after_secs,
+    }
+}
+
+/// Normaliza lo escrito en la barra unificada:
+/// - URL con esquema -> tal cual;
+/// - `localhost` / `127.0.0.1` -> `http://`;
+/// - dominio con punto -> `https://`;
+/// - cualquier otra cosa -> búsqueda en DuckDuckGo.
+pub fn normalize_navigation(raw: &str) -> Option<String> {
+    let input = raw.trim();
+    if input.is_empty() {
+        return None;
+    }
+    if input.starts_with("millm://") || input.starts_with("about:") {
+        return Some(input.to_string());
+    }
+    if let Some((scheme, _)) = input.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Some(input.to_string());
+        }
+        return Some(format!(
+            "https://duckduckgo.com/?q={}",
+            encode_query(input)
+        ));
+    }
+    if input.contains(char::is_whitespace) {
+        return Some(format!(
+            "https://duckduckgo.com/?q={}",
+            encode_query(input)
+        ));
+    }
+    let host = input.split('/').next().unwrap_or(input);
+    if host == "localhost" || host.starts_with("localhost:") || host.starts_with("127.0.0.1") {
+        return Some(format!("http://{input}"));
+    }
+    if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
+        return Some(format!("https://{input}"));
+    }
+    Some(format!(
+        "https://duckduckgo.com/?q={}",
+        encode_query(input)
+    ))
+}
+
+fn encode_query(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Procesa mensajes del Core Shell (sin tocar ventanas ni red).
+pub fn dispatch(
+    msg: UiMessage,
+    state: &mut AppState,
+    console: &mut Console,
+    ctx: DispatchContext<'_>,
+) -> Vec<CoreEvent> {
+    let mut events = Vec::new();
+    match msg {
+        UiMessage::GetState => {
+            let entries = console.entries();
+            if !entries.is_empty() {
+                events.push(CoreEvent::Logs { entries });
+            }
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::Ping => events.push(CoreEvent::Pong {
+            version: ctx.version.to_string(),
+        }),
+        UiMessage::GetProxyInfo => events.push(CoreEvent::ProxyInfo {
+            address: ctx.proxy_addr.unwrap_or("desactivado").to_string(),
+            rules: ctx.proxy_rules,
+        }),
+        UiMessage::NewTab { url } => {
+            let requested = url.unwrap_or_default();
+            let target = if requested.trim().is_empty() || requested.trim() == NEW_TAB_URL {
+                NEW_TAB_URL.to_string()
+            } else {
+                normalize_navigation(&requested).unwrap_or_else(|| NEW_TAB_URL.to_string())
+            };
+            let tab = state.new_tab(target.clone(), ctx.now);
+            let entry = console.info(format!("Nueva pestaña {} -> {}", tab.id, target), ctx.now);
+            events.push(CoreEvent::Log { entry });
+            events.push(CoreEvent::Navigate {
+                tab_id: tab.id.clone(),
+                url: target,
+            });
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::CloseTab { tab_id } => {
+            if state.close_tab(&tab_id, ctx.now) {
+                let entry = console.info(format!("Pestaña cerrada: {tab_id}"), ctx.now);
+                events.push(CoreEvent::Log { entry });
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: format!("No existe la pestaña {tab_id}"),
+                });
+            }
+        }
+        UiMessage::ActivateTab { tab_id } => {
+            if state.activate(&tab_id, ctx.now) {
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: format!("No existe la pestaña {tab_id}"),
+                });
+            }
+        }
+        UiMessage::Navigate { url } => {
+            let Some(tab_id) = state.active_tab_id().map(str::to_string) else {
+                events.push(CoreEvent::Error {
+                    message: "No hay pestaña activa".to_string(),
+                });
+                return events;
+            };
+            let Some(target) = normalize_navigation(&url) else {
+                events.push(CoreEvent::Error {
+                    message: "La URL está vacía".to_string(),
+                });
+                return events;
+            };
+            state.set_url(&tab_id, &target, None);
+            let entry = console.info(format!("Navegar {tab_id} -> {target}"), ctx.now);
+            events.push(CoreEvent::Log { entry });
+            events.push(CoreEvent::Navigate {
+                tab_id,
+                url: target,
+            });
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::Back => events.push(CoreEvent::ShellAction {
+            tab_id: state.active_tab_id().map(str::to_string),
+            action: ShellAction::Back,
+        }),
+        UiMessage::Forward => events.push(CoreEvent::ShellAction {
+            tab_id: state.active_tab_id().map(str::to_string),
+            action: ShellAction::Forward,
+        }),
+        UiMessage::Reload => events.push(CoreEvent::ShellAction {
+            tab_id: state.active_tab_id().map(str::to_string),
+            action: ShellAction::Reload,
+        }),
+        UiMessage::SleepTab { tab_id } => {
+            if state.sleep_tab(&tab_id) {
+                let entry =
+                    console.info(format!("Pestaña dormida: {tab_id} (Tab Sleeping)"), ctx.now);
+                events.push(CoreEvent::Log { entry });
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: format!("No se puede dormir la pestaña {tab_id}"),
+                });
+            }
+        }
+        UiMessage::WakeTab { tab_id } => {
+            if state.wake_tab(&tab_id, ctx.now) {
+                let entry = console.info(format!("Pestaña despierta: {tab_id}"), ctx.now);
+                events.push(CoreEvent::Log { entry });
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: format!("La pestaña {tab_id} no estaba dormida"),
+                });
+            }
+        }
+        UiMessage::TogglePrivate => {
+            let on = state.toggle_private();
+            let entry = console.info(
+                format!(
+                    "Modo privado: {}",
+                    if on { "activado" } else { "desactivado" }
+                ),
+                ctx.now,
+            );
+            events.push(CoreEvent::Log { entry });
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::SetSleepTimeout { seconds } => {
+            let clamped = seconds.clamp(30, 7_200);
+            state.sleep_after_secs = clamped;
+            let entry = console.info(
+                format!("Tab Sleeping configurado en {clamped} segundos."),
+                ctx.now,
+            );
+            events.push(CoreEvent::Log { entry });
+            events.push(snapshot_event(state, ctx.safe_mode));
+        }
+        UiMessage::Log { message } => {
+            let entry = console.info(message, ctx.now);
+            events.push(CoreEvent::Log { entry });
+        }
+        // Mensajes interceptados directamente por el shell (módulos, bóveda, IA, backup, WASM, telemetría, layout).
+        _ => {
+            events.push(CoreEvent::Error {
+                message: "Subsistema no conectado en este contexto.".to_string(),
+            });
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::app_state::AppState;
+    use crate::core::console::Console;
+
+    fn ctx(now: u64) -> DispatchContext<'static> {
+        DispatchContext {
+            safe_mode: false,
+            version: "0.1.0",
+            now,
+            proxy_addr: Some("127.0.0.1:12345"),
+            proxy_rules: 3,
+        }
+    }
+
+    #[test]
+    fn get_proxy_info_devuelve_direccion_y_reglas() {
+        let mut state = AppState::new();
+        let mut console = Console::new();
+        let events = dispatch(UiMessage::GetProxyInfo, &mut state, &mut console, ctx(1));
+        assert_eq!(
+            events,
+            vec![CoreEvent::ProxyInfo {
+                address: "127.0.0.1:12345".to_string(),
+                rules: 3
+            }]
+        );
+    }
+
+    #[test]
+    fn parsea_mensajes_json() {
+        let m = parse(r#"{"type":"new_tab","url":"example.com"}"#).expect("json");
+        assert_eq!(
+            m,
+            UiMessage::NewTab {
+                url: Some("example.com".to_string())
+            }
+        );
+        let m = parse(r#"{"type":"new_tab"}"#).expect("json");
+        assert_eq!(m, UiMessage::NewTab { url: None });
+        let m = parse(r#"{"type":"get_state"}"#).expect("json");
+        assert_eq!(m, UiMessage::GetState);
+        let m = parse(r#"{"type":"set_layout","top":88.0,"bottom":26.0,"content_visible":true}"#)
+            .expect("layout");
+        assert_eq!(
+            m,
+            UiMessage::SetLayout {
+                top: 88.0,
+                bottom: 26.0,
+                content_visible: true
+            }
+        );
+    }
+
+    #[test]
+    fn normaliza_urls_y_busquedas() {
+        assert_eq!(
+            normalize_navigation("https://example.com/a").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            normalize_navigation("example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            normalize_navigation("localhost:7860").as_deref(),
+            Some("http://localhost:7860")
+        );
+        assert_eq!(
+            normalize_navigation("modelos de lenguaje").as_deref(),
+            Some("https://duckduckgo.com/?q=modelos+de+lenguaje")
+        );
+        assert_eq!(
+            normalize_navigation("millm://newtab").as_deref(),
+            Some("millm://newtab")
+        );
+        assert_eq!(
+            normalize_navigation("ftp://example.com").as_deref(),
+            Some("https://duckduckgo.com/?q=ftp%3A%2F%2Fexample.com")
+        );
+        assert_eq!(
+            normalize_navigation("javascript://alert(1)").as_deref(),
+            Some("https://duckduckgo.com/?q=javascript%3A%2F%2Falert%281%29")
+        );
+        assert_eq!(
+            normalize_navigation("file:///etc/passwd").as_deref(),
+            Some("https://duckduckgo.com/?q=file%3A%2F%2F%2Fetc%2Fpasswd")
+        );
+        assert_eq!(normalize_navigation("   "), None);
+    }
+
+    #[test]
+    fn new_tab_y_navigate_emiten_eventos() {
+        let mut state = AppState::new();
+        let mut console = Console::new();
+        let events = dispatch(
+            UiMessage::NewTab { url: None },
+            &mut state,
+            &mut console,
+            ctx(10),
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Navigate { .. })));
+        assert_eq!(state.tabs().len(), 1);
+
+        let events = dispatch(
+            UiMessage::Navigate {
+                url: "hola mundo".to_string(),
+            },
+            &mut state,
+            &mut console,
+            ctx(11),
+        );
+        let nav = events.iter().find_map(|e| match e {
+            CoreEvent::Navigate { url, .. } => Some(url.clone()),
+            _ => None,
+        });
+        assert_eq!(nav.as_deref(), Some("https://duckduckgo.com/?q=hola+mundo"));
+    }
+
+    #[test]
+    fn cerrar_pestana_inexistente_da_error() {
+        let mut state = AppState::new();
+        let mut console = Console::new();
+        let events = dispatch(
+            UiMessage::CloseTab {
+                tab_id: "nope".to_string(),
+            },
+            &mut state,
+            &mut console,
+            ctx(1),
+        );
+        assert!(matches!(events.first(), Some(CoreEvent::Error { .. })));
+    }
+
+    #[test]
+    fn back_devuelve_shell_action() {
+        let mut state = AppState::new();
+        let mut console = Console::new();
+        state.new_tab("https://example.com", 1);
+        let events = dispatch(UiMessage::Back, &mut state, &mut console, ctx(2));
+        assert_eq!(
+            events,
+            vec![CoreEvent::ShellAction {
+                tab_id: Some("tab-1".to_string()),
+                action: ShellAction::Back
+            }]
+        );
+    }
+}

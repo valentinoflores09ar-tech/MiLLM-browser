@@ -1,0 +1,250 @@
+//! Motor liviano de reglas de red (`net_rules`) para el proxy local.
+//!
+//! Cada regla tiene `action: "block"` y un `pattern` con esta sintaxis:
+//!
+//! | Patrón                 | Significado                                                        |
+//! |------------------------|--------------------------------------------------------------------|
+//! | `ejemplo.com`          | host exacto o cualquier subdominio (`ads.ejemplo.com`)             |
+//! | `*.ejemplo.com`        | `ejemplo.com` y sus subdominios                                    |
+//! | `\|\|ejemplo.com^`      | estilo Adblock: dominio y subdominios                              |
+//! | `*texto*` (con `/` o `://`) | glob contra la URL completa (p. ej. `*/ads/*`, `http://x.com/promo*`) |
+//! | `# ...` o `// ...`     | comentario (se ignora)                                             |
+//!
+//! Por ahora solo se implementa `Block`; `Allow`/`net:modify_body` quedan para
+//! la Fase 3 (módulos) con permisos por dominio.
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub const RULES_FILE: &str = "net_rules.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetAction {
+    Block,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetRule {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub action: NetAction,
+    pub pattern: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RulesFile {
+    Wrapped { rules: Vec<NetRule> },
+    List(Vec<NetRule>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RulesEngine {
+    rules: Vec<NetRule>,
+}
+
+impl RulesEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construye el motor descartando reglas vacías o comentarios.
+    pub fn from_rules(rules: Vec<NetRule>) -> Self {
+        let rules = rules
+            .into_iter()
+            .filter(|r| {
+                let p = r.pattern.trim();
+                !p.is_empty() && !p.starts_with('#') && !p.starts_with("//")
+            })
+            .collect();
+        Self { rules }
+    }
+
+    /// Acepta `{"rules":[...]}` o directamente `[...]`.
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        let parsed: RulesFile = serde_json::from_str(raw)?;
+        let rules = match parsed {
+            RulesFile::Wrapped { rules } => rules,
+            RulesFile::List(rules) => rules,
+        };
+        Ok(Self::from_rules(rules))
+    }
+
+    /// Carga `<data_dir>/net_rules.json` si existe. Devuelve el motor y un
+    /// mensaje de error opcional (para la Consola Interna) sin cortar el arranque.
+    pub fn load(data_dir: &Path) -> (Self, Option<String>) {
+        let path = data_dir.join(RULES_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match Self::from_json_str(&raw) {
+                Ok(engine) => (engine, None),
+                Err(err) => (
+                    Self::new(),
+                    Some(format!("net_rules.json inválido ({}): {err}", path.display())),
+                ),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Self::new(), None),
+            Err(err) => (
+                Self::new(),
+                Some(format!("No se pudo leer {}: {err}", path.display())),
+            ),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Devuelve un motor nuevo con las reglas base más las de módulos activos.
+    pub fn extended_with(&self, extra: &[NetRule]) -> Self {
+        let mut rules = self.rules.clone();
+        rules.extend(extra.iter().cloned());
+        Self { rules }
+    }
+
+    /// Devuelve la primera regla de bloqueo que coincide con `host` y `url`.
+    pub fn match_block(&self, host: &str, url: &str) -> Option<&NetRule> {
+        let host_l = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        for rule in &self.rules {
+            if rule_matches(&rule.pattern, &host_l, url) {
+                return Some(rule);
+            }
+        }
+        None
+    }
+}
+
+fn rule_matches(pattern: &str, host_l: &str, url: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(domain) = pat.strip_prefix("||") {
+        let domain = domain.trim_end_matches('^').to_ascii_lowercase();
+        return !domain.is_empty() && host_matches_domain(host_l, &domain);
+    }
+    if pat.contains("://") || pat.contains('/') {
+        return glob_match(&pat.to_ascii_lowercase(), &url.to_ascii_lowercase());
+    }
+    let p = pat.to_ascii_lowercase();
+    if let Some(suffix) = p.strip_prefix("*.") {
+        return host_matches_domain(host_l, suffix);
+    }
+    if p.contains('*') || p.contains('?') {
+        return glob_match(&p, host_l);
+    }
+    host_matches_domain(host_l, &p)
+}
+
+fn host_matches_domain(host_l: &str, domain: &str) -> bool {
+    host_l == domain || host_l.ends_with(&format!(".{domain}"))
+}
+
+/// Matchea un patrón de dominio (para `dom_script.matches` de módulos):
+/// `ejemplo.com`, `*.ejemplo.com`, `||ejemplo.com^` o comodines `*`/`?`.
+pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() || h.is_empty() {
+        return false;
+    }
+    let p = p.strip_prefix("||").unwrap_or(&p).trim_end_matches('^');
+    if let Some(suffix) = p.strip_prefix("*.") {
+        return host_matches_domain(&h, suffix);
+    }
+    if p.contains('*') || p.contains('?') {
+        return glob_match(p, &h);
+    }
+    host_matches_domain(&h, p)
+}
+
+/// Glob simple (`*` y `?`) sin dependencias externas.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(patterns: &[&str]) -> RulesEngine {
+        RulesEngine::from_rules(
+            patterns
+                .iter()
+                .map(|p| NetRule {
+                    id: None,
+                    action: NetAction::Block,
+                    pattern: (*p).to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn bloquea_dominio_y_subdominios() {
+        let e = engine(&["ads.ejemplo.com"]);
+        assert!(e.match_block("ads.ejemplo.com", "https://ads.ejemplo.com/x").is_some());
+        assert!(e.match_block("sub.ads.ejemplo.com", "https://sub.ads.ejemplo.com/x").is_some());
+        assert!(e.match_block("ejemplo.com", "https://ejemplo.com").is_none());
+        assert!(e.match_block("no-ads.ejemplo.com", "https://no-ads.ejemplo.com").is_none());
+    }
+
+    #[test]
+    fn comodin_y_estilo_adblock() {
+        let e = engine(&["*.tracker.net", "||doubleclick.net^"]);
+        assert!(e.match_block("a.tracker.net", "").is_some());
+        assert!(e.match_block("tracker.net", "").is_some());
+        assert!(e.match_block("doubleclick.net", "").is_some());
+        assert!(e.match_block("g.doubleclick.net", "").is_some());
+        assert!(e.match_block("notdoubleclick.net", "").is_none());
+    }
+
+    #[test]
+    fn glob_contra_url_completa() {
+        let e = engine(&["*/ads/*", "http://x.com/promo*"]);
+        assert!(e.match_block("sitio.com", "https://sitio.com/ads/banner.js").is_some());
+        assert!(e.match_block("x.com", "http://x.com/promo-de-lanzamiento").is_some());
+        assert!(e.match_block("sitio.com", "https://sitio.com/contenido.js").is_none());
+    }
+
+    #[test]
+    fn ignora_comentarios_y_json_ambos_formatos() {
+        let a = RulesEngine::from_json_str(
+            r#"{"rules":[{"action":"block","pattern":"# comentario"},{"action":"block","pattern":"||ads.com^"}]}"#,
+        )
+        .expect("json");
+        assert_eq!(a.len(), 1);
+        let b = RulesEngine::from_json_str(r#"[{"action":"block","pattern":"ads.com"}]"#).expect("json");
+        assert_eq!(b.len(), 1);
+        assert!(RulesEngine::from_json_str("{no es json").is_err());
+    }
+}
