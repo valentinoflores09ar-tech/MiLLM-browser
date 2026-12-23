@@ -48,6 +48,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests (cargo test)
+        env:
+          RUST_BACKTRACE: "1"
         run: cargo test
 
       - name: Build portable Linux x64 release (baseline x86-64, no AVX2)
@@ -98,6 +100,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests (cargo test)
+        env:
+          RUST_BACKTRACE: "1"
         run: cargo test
 
       - name: Build portable Windows x64 release (baseline x86-64, no AVX2)
