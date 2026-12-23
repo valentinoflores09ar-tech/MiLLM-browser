@@ -1,6 +1,6 @@
 [package]
 name = "millm-browser"
-version = "0.2.0"
+version = "1.1.0"
 edition = "2021"
 description = "MiLLM Browser — navegador ultraliviano, local-first y extensible (Fases 1–5)"
 license = "MIT"

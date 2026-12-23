@@ -1,4 +1,4 @@
-// MiLLM Browser — Chrome UI (v0.2.0).
+// MiLLM Browser — Chrome UI (v1.1.0).
 // Comunica con el núcleo Rust por IPC nativo de wry: window.ipc.postMessage(JSON).
 // Rust responde invocando window.__millmRecv(evento).
 (() => {

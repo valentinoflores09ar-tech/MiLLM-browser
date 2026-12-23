@@ -84,6 +84,9 @@ enum ContentNavEvent {
         tab_id: String,
         title: String,
     },
+    NewTab {
+        url: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,8 +288,9 @@ struct BrowserShell {
     vault: Vault,
     wasm_registry: SandboxRegistry,
 
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     event_proxy: EventLoopProxy<UserEvent>,
+    last_history: HashMap<String, (String, u64)>,
 
     content_ipc_tx: mpsc::Sender<(String, String)>,
     content_nav_tx: mpsc::Sender<ContentNavEvent>,
@@ -439,6 +443,9 @@ impl BrowserShell {
         let nav_wake_title = self.event_proxy.clone();
         let nav_tab_title = tab_id.to_string();
 
+        let nav_tx_new = self.content_nav_tx.clone();
+        let nav_wake_new = self.event_proxy.clone();
+
         let ctx = if private {
             &mut self.private_ctx
         } else {
@@ -500,6 +507,17 @@ impl BrowserShell {
                 {
                     let _ = nav_wake_title.send_event(UserEvent::ContentNav);
                 }
+            })
+            .with_new_window_req_handler(move |target_url| {
+                if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                    if nav_tx_new
+                        .send(ContentNavEvent::NewTab { url: target_url })
+                        .is_ok()
+                    {
+                        let _ = nav_wake_new.send_event(UserEvent::ContentNav);
+                    }
+                }
+                false
             });
 
         if let Some(addr) = proxy_addr {
@@ -634,17 +652,27 @@ impl BrowserShell {
                     // Historial SQLite: omitir siempre en modo privado.
                     let is_private = self.state.is_tab_private(&tab_id);
                     if !is_private && is_history_url(&url) {
-                        let title = self
-                            .state
-                            .tab(&tab_id)
-                            .map(|t| t.title.clone())
-                            .unwrap_or_default();
-                        if let Some(db) = self.db.as_ref() {
-                            if let Err(err) = db.add_history(&url, &title, now as i64) {
-                                self.log_and_push_error(
-                                    format!("No se pudo guardar historial: {err}"),
-                                    now,
-                                );
+                        let duplicate = self
+                            .last_history
+                            .get(&tab_id)
+                            .is_some_and(|(prev_url, prev_ts)| {
+                                prev_url == &url && now.saturating_sub(*prev_ts) < 5
+                            });
+                        if !duplicate {
+                            let title = self
+                                .state
+                                .tab(&tab_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            if let Some(db) = self.db.as_ref() {
+                                if let Err(err) = db.add_history(&url, &title, now as i64) {
+                                    self.log_and_push_error(
+                                        format!("No se pudo guardar historial: {err}"),
+                                        now,
+                                    );
+                                } else {
+                                    self.last_history.insert(tab_id.clone(), (url.clone(), now));
+                                }
                             }
                         }
                     }
@@ -661,6 +689,29 @@ impl BrowserShell {
                     self.sync_window_title();
                 }
             }
+            ContentNavEvent::NewTab { url } => {
+                let tab = self.state.new_tab(url.clone(), now);
+                self.push_event(
+                    &CoreEvent::Navigate {
+                        tab_id: tab.id.clone(),
+                        url: url.clone(),
+                    },
+                    now,
+                );
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+                self.navigate_tab_webview(&tab.id, &url, now);
+                self.sync_window_title();
+            }
+        }
+    }
+
+    fn shutdown_cleanly(&mut self) {
+        self.tab_views.clear();
+        self.vault.lock();
+        save_clean_exit(&self.data_dir, &self.crash_state);
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
         }
     }
 
@@ -1103,14 +1154,16 @@ impl BrowserShell {
                         );
                         let tx = self.ai_tx.clone();
                         let wake = self.event_proxy.clone();
-                        self.runtime.handle().spawn(async move {
-                            let res = ai_client::generate_module(&cfg, &prompt)
-                                .await
-                                .map_err(|e| e.to_string());
-                            if tx.send(res).is_ok() {
-                                let _ = wake.send_event(UserEvent::AiResult);
-                            }
-                        });
+                        if let Some(rt) = self.runtime.as_ref() {
+                            rt.handle().spawn(async move {
+                                let res = ai_client::generate_module(&cfg, &prompt)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                if tx.send(res).is_ok() {
+                                    let _ = wake.send_event(UserEvent::AiResult);
+                                }
+                            });
+                        }
                     }
                     Err(err) => {
                         self.push_event(
@@ -1357,12 +1410,14 @@ impl BrowserShell {
                 );
                 let tx = self.wasm_tx.clone();
                 let wake = self.event_proxy.clone();
-                self.runtime.handle().spawn_blocking(move || {
-                    let report = sandbox::run_sandboxed(&module_id, &source, limits);
-                    if tx.send(report).is_ok() {
-                        let _ = wake.send_event(UserEvent::WasmResult);
-                    }
-                });
+                if let Some(rt) = self.runtime.as_ref() {
+                    rt.handle().spawn_blocking(move || {
+                        let report = sandbox::run_sandboxed(&module_id, &source, limits);
+                        if tx.send(report).is_ok() {
+                            let _ = wake.send_event(UserEvent::WasmResult);
+                        }
+                    });
+                }
             }
             UiMessage::WasmPromote { module_id } => match self.wasm_registry.promote(&module_id) {
                 Ok(_) => {
@@ -1868,8 +1923,9 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         module_tokens: HashMap::new(),
         vault,
         wasm_registry,
-        runtime,
+        runtime: Some(runtime),
         event_proxy,
+        last_history: HashMap::new(),
         content_ipc_tx,
         content_nav_tx,
         ai_tx,
@@ -1897,9 +1953,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                     let now = crate::core::now_unix();
                     shell.handle_chrome_ipc(&raw, now);
                     if shell.should_exit {
-                        shell.tab_views.clear();
-                        shell.vault.lock();
-                        save_clean_exit(&shell.data_dir, &shell.crash_state);
+                        shell.shutdown_cleanly();
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -1956,9 +2010,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                shell.tab_views.clear();
-                shell.vault.lock();
-                save_clean_exit(&shell.data_dir, &shell.crash_state);
+                shell.shutdown_cleanly();
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
