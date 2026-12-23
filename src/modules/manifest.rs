@@ -240,7 +240,7 @@ pub fn valid_version(v: &str) -> bool {
     if v.is_empty() || v.len() > 24 {
         return false;
     }
-    let core = v.split(|c| c == '-' || c == '+').next().unwrap_or(v);
+    let core = v.split(['-', '+']).next().unwrap_or(v);
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() != 3 {
         return false;

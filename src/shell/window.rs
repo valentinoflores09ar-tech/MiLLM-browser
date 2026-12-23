@@ -88,6 +88,7 @@ enum ContentNavEvent {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 enum ContentSdkMessage {
     SdkLog {
         #[serde(default)]

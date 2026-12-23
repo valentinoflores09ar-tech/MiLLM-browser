@@ -110,12 +110,9 @@ impl RulesEngine {
     /// Devuelve la primera regla de bloqueo que coincide con `host` y `url`.
     pub fn match_block(&self, host: &str, url: &str) -> Option<&NetRule> {
         let host_l = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        for rule in &self.rules {
-            if rule_matches(&rule.pattern, &host_l, url) {
-                return Some(rule);
-            }
-        }
-        None
+        self.rules
+            .iter()
+            .find(|rule| rule_matches(&rule.pattern, &host_l, url))
     }
 }
 
