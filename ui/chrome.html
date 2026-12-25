@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>MiLLM Browser</title>
   <style>/*{{MILLM_STYLES}}*/</style>
+  <style id="canvasCustomStyle"></style>
 </head>
 <body>
   <div id="chromeTop" class="chrome-top">
@@ -34,7 +35,12 @@
         <span id="omniIcon" class="omni-icon" aria-hidden="true">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.3"/><path d="M10.4 10.4L13.4 13.4"/></svg>
         </span>
-        <input id="omnibox" type="text" spellcheck="false" placeholder="Buscar en Google o escribir una URL (Ctrl+L)" aria-label="Barra de dirección y búsqueda" />
+        <input id="omnibox" type="text" list="omniSuggestions" spellcheck="false" placeholder="Buscar en Google o escribir una URL (Ctrl+L · atajos !yt !gh !ddg)" aria-label="Barra de dirección y búsqueda" />
+        <datalist id="omniSuggestions"></datalist>
+        <button id="btnZoomReset" class="zoom-pill hidden" type="button" title="Restablecer zoom al 100% (Ctrl+0)">100%</button>
+        <button id="btnBookmark" class="omni-star" type="button" title="Guardar en marcadores (Ctrl+D)" aria-label="Guardar marcador" aria-pressed="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1l1.82 3.69 4.08.59-2.95 2.88.7 4.06L8 11.4l-3.65 1.92.7-4.06L2.1 6.38l4.08-.59L8 2.1z"/></svg>
+        </button>
         <button id="btnEngineCycle" class="engine-pill" type="button" title="Cambiar buscador predeterminado (clic para alternar)" aria-label="Cambiar buscador">G</button>
         <button class="omni-go" type="submit" title="Ir / Buscar" aria-label="Ir">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h9.5M8.8 4.2L12.8 8l-4 3.8"/></svg>
@@ -44,82 +50,157 @@
       <div id="moduleWidgets" class="module-widgets" role="toolbar" aria-label="Módulos"></div>
 
       <div class="chrome-right">
+        <button id="btnAiCanvas" class="ai-canvas-btn" type="button" title="Chat Multi-IA y personalización del navegador en vivo (Ctrl+Shift+A)" aria-label="Abrir Chat IA y Lienzo" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l1.45 3.75L13.2 7l-3.75 1.45L8 12.2 6.55 8.45 2.8 7l3.75-1.45L8 1.8z"/><path d="M12.6 11.3l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6.6-1.5z"/></svg>
+          <span>IA · Lienzo</span>
+        </button>
+        <button id="btnFindToggle" class="icon-btn" type="button" title="Buscar en la página (Ctrl+F)" aria-label="Buscar en la página">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L13.5 13.5"/></svg>
+        </button>
         <button id="btnPrivate" class="icon-btn private-btn" type="button" title="Modo privado para nuevas pestañas" aria-label="Modo privado" aria-pressed="false">
           <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7.5h12"/><path d="M4.2 7.5L5.4 3.8a.8.8 0 0 1 .76-.55h3.68a.8.8 0 0 1 .76.55l1.2 3.7"/><circle cx="5.4" cy="11" r="2"/><circle cx="10.6" cy="11" r="2"/><path d="M7.4 10.8h1.2"/></svg>
         </button>
         <span id="privatePill" class="pill hidden" title="Las nuevas pestañas se abren en modo privado">Privado</span>
-        <button id="btnShield" class="shield-btn" type="button" title="Escudo de red / Proxy local (clic para ver consola)" aria-label="Estado del escudo de red">
+        <button id="btnShield" class="shield-btn" type="button" title="Escudo Nativo QUIC activo (clic para ver consola)" aria-label="Estado del escudo de red">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3.3-2.1 5.6-5 6.4-2.9-.8-5-3.1-5-6.4v-4l5-2z"/></svg>
-          <span id="shieldCount">0</span>
+          <span id="shieldCount">26</span>
         </button>
         <button id="btnConsole" class="icon-btn" type="button" title="Consola interna (Ctrl+`)" aria-label="Consola interna">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="2"/><path d="M5 6.2L7 8l-2 1.8M8.5 10h2.5"/></svg>
         </button>
-        <button id="btnSettings" class="icon-btn" type="button" title="Ajustes, módulos, bóveda y WASM" aria-label="Ajustes">
+        <button id="btnSettings" class="icon-btn" type="button" title="Ajustes, rendimiento GPU, módulos y bóveda" aria-label="Ajustes">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 8a5.2 5.2 0 0 0-.1-.95l1.3-1-1.3-2.25-1.56.55a5.3 5.3 0 0 0-1.64-.95L9.5 1.8H6.5l-.4 1.6a5.3 5.3 0 0 0-1.64.95L2.9 3.8 1.6 6.05l1.3 1a5.2 5.2 0 0 0 0 1.9l-1.3 1 1.3 2.25 1.56-.55c.5.38 1.05.7 1.64.95l.4 1.6h3l.4-1.6c.59-.25 1.14-.57 1.64-.95l1.56.55 1.3-2.25-1.3-1c.07-.31.1-.63.1-.95z"/></svg>
         </button>
       </div>
       <div id="loadBar" class="load-bar hidden" aria-hidden="true"></div>
     </header>
+
+    <div id="bookmarksBar" class="bookmarks-bar hidden" role="toolbar" aria-label="Barra de marcadores"></div>
+
+    <div id="findBar" class="find-bar hidden" role="search" aria-label="Buscar en la página">
+      <input id="findInput" type="text" spellcheck="false" placeholder="Buscar texto en la página actual..." aria-label="Texto a buscar" />
+      <button id="btnFindPrev" class="btn-mini" type="button" title="Anterior (Shift+Enter)">Anterior</button>
+      <button id="btnFindNext" class="btn-mini primary-mini" type="button" title="Siguiente (Enter)">Siguiente</button>
+      <button id="btnFindClose" class="btn-mini" type="button" aria-label="Cerrar búsqueda">Cerrar</button>
+    </div>
+
+    <!-- Panel acoplado sin solapamiento Multi-WebView: deja la web activa visible abajo -->
+    <section id="aiDrawer" class="ai-drawer hidden" aria-label="Copiloto Multi-IA y Lienzo Vivo">
+      <div class="ai-drawer-grid">
+        <aside class="ai-config-col">
+          <div class="ai-col-head">
+            <strong>Proveedor IA y API Keys</strong>
+            <span id="quickKeyBadge" class="module-state state-trial">Sin key</span>
+          </div>
+
+          <div id="providerPills" class="provider-pills" role="group" aria-label="Proveedores de IA">
+            <button class="ppill active" type="button" data-qprov="deepseek">DeepSeek</button>
+            <button class="ppill" type="button" data-qprov="claude">Claude</button>
+            <button class="ppill" type="button" data-qprov="openai">OpenAI</button>
+            <button class="ppill" type="button" data-qprov="gemini">Gemini</button>
+            <button class="ppill" type="button" data-qprov="openrouter">OpenRouter</button>
+            <button class="ppill" type="button" data-qprov="groq">Groq</button>
+            <button class="ppill" type="button" data-qprov="mistral">Mistral</button>
+            <button class="ppill" type="button" data-qprov="xai">Grok</button>
+            <button class="ppill" type="button" data-qprov="millm-studio">MiLLM Local</button>
+            <button class="ppill" type="button" data-qprov="ollama">Ollama</button>
+            <button class="ppill" type="button" data-qprov="custom">Custom</button>
+          </div>
+
+          <div class="ai-key-form">
+            <div class="ai-row-two">
+              <input id="quickModelInput" type="text" spellcheck="false" placeholder="Modelo (ej. deepseek-chat / claude-3-7-sonnet-latest)" aria-label="Modelo de IA" />
+              <input id="quickEndpointInput" class="hidden" type="text" spellcheck="false" placeholder="https://.../v1/chat/completions" aria-label="Endpoint personalizado" />
+            </div>
+            <div class="ai-key-row">
+              <input id="quickApiKeyInput" type="password" autocomplete="off" placeholder="Pegá la API Key de este proveedor (se guarda cifrada)..." aria-label="API Key del proveedor seleccionado" />
+              <button id="btnQuickSaveKey" class="btn-mini primary-mini" type="button">Guardar</button>
+              <button id="btnQuickClearKey" class="btn-mini danger-mini hidden" type="button" title="Borrar la API Key guardada de este proveedor">Borrar</button>
+            </div>
+          </div>
+
+          <div class="canvas-presets-box">
+            <div class="ai-col-head">
+              <strong>Lienzo en 1 clic</strong>
+              <div class="preset-mini-actions">
+                <button id="btnCanvasUndo" class="btn-mini hidden" type="button">Deshacer</button>
+                <button id="btnCanvasReset" class="btn-mini" type="button">Original</button>
+              </div>
+            </div>
+            <div class="preset-row">
+              <button class="btn-mini" type="button" data-canvas-preset="cyberpunk">Cyberpunk</button>
+              <button class="btn-mini" type="button" data-canvas-preset="matrix">Matrix</button>
+              <button class="btn-mini" type="button" data-canvas-preset="ocean">Océano</button>
+              <button class="btn-mini" type="button" data-canvas-preset="compact">Compacto</button>
+            </div>
+            <div class="ai-toggles">
+              <label class="inline-check small">
+                <input id="chkAiReadPage" type="checkbox" checked />
+                <span>Leer pestaña abierta</span>
+              </label>
+              <label class="inline-check small">
+                <input id="chkAiAutoCanvas" type="checkbox" checked />
+                <span>Modificar lienzo en vivo</span>
+              </label>
+            </div>
+          </div>
+        </aside>
+
+        <div class="ai-chat-col">
+          <div class="ai-chat-head">
+            <div class="ai-prompt-chips">
+              <button class="chip-btn" type="button" data-ai-chip="Personalizá el navegador con un tema cyberpunk violeta neón y barra compacta">Tema Cyberpunk</button>
+              <button class="chip-btn" type="button" data-ai-chip="Resumime los puntos clave de la página abierta">Resumir página</button>
+              <button class="chip-btn" type="button" data-ai-chip="Creá un módulo para YouTube que oculte los Shorts y distracciones">Ocultar Shorts YT</button>
+              <button class="chip-btn" type="button" data-ai-chip="Agregá accesos rápidos a ChatGPT, Claude y Hugging Face en Nueva Pestaña">Agregar accesos</button>
+            </div>
+            <div class="ai-head-btns">
+              <button id="btnAiClearChat" class="btn-mini" type="button" title="Limpiar conversación">Limpiar</button>
+              <button id="btnAiExpand" class="btn-mini" type="button" title="Ampliar o compactar panel">Ampliar</button>
+              <button id="btnAiClose" class="btn-mini" type="button" aria-label="Cerrar panel IA">Cerrar</button>
+            </div>
+          </div>
+
+          <div id="aiChatMessages" class="ai-chat-messages" role="log" aria-live="polite"></div>
+
+          <form id="aiChatForm" class="ai-chat-form" autocomplete="off">
+            <input id="aiChatInput" type="text" placeholder="Hablá con tu IA o pedile modificar colores, barra, accesos o sitios web..." aria-label="Mensaje para el copiloto IA" />
+            <button id="btnAiSend" class="btn primary" type="submit">Enviar</button>
+          </form>
+        </div>
+      </div>
+    </section>
   </div>
 
   <main id="stage" class="stage" aria-label="Nueva pestaña">
     <div id="stageEmpty" class="stage-empty">
       <div class="brand-lockup">
         <div class="brand-mark" aria-hidden="true">M</div>
-        <h1 class="brand-title">MiLLM Browser</h1>
+        <h1 id="brandTitleText" class="brand-title">MiLLM Browser</h1>
       </div>
 
       <form id="newTabSearchForm" class="hero-search" autocomplete="off" role="search">
         <svg class="hero-search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/></svg>
-        <input id="newTabSearchInput" type="text" spellcheck="false" placeholder="Buscá en Google o escribí una dirección web..." aria-label="Buscar en la web" />
+        <input id="newTabSearchInput" type="text" list="omniSuggestions" spellcheck="false" placeholder="Buscá en Google o escribí una dirección web..." aria-label="Buscar en la web" />
         <button class="hero-search-btn" type="submit">Buscar</button>
       </form>
 
       <div id="enginePicker" class="engine-picker" role="group" aria-label="Buscador predeterminado">
         <button class="epill active" type="button" data-engine="google">Google</button>
-        <button class="epill" type="button" data-engine="duckduckgo">DuckDuckGo</button>
         <button class="epill" type="button" data-engine="youtube">YouTube</button>
+        <button class="epill" type="button" data-engine="duckduckgo">DuckDuckGo</button>
+        <button class="epill" type="button" data-engine="github">GitHub</button>
+        <button class="epill" type="button" data-engine="wikipedia">Wikipedia</button>
         <button class="epill" type="button" data-engine="bing">Bing</button>
       </div>
 
-      <div class="shortcut-grid" aria-label="Accesos rápidos">
-        <button class="shortcut-tile" type="button" data-quick-url="https://www.google.com">
-          <span class="tile-icon tile-google">
-            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.8 10.2h-6.6M15.4 6A6.8 6.8 0 1 0 16.8 10.2"/></svg>
-          </span>
-          <span class="tile-label">Google</span>
-        </button>
-        <button class="shortcut-tile" type="button" data-quick-url="https://www.youtube.com">
-          <span class="tile-icon tile-yt">
-            <svg viewBox="0 0 20 20" width="20" height="20" fill="currentColor"><path d="M17.2 6.3a2 2 0 0 0-1.4-1.4C14.5 4.5 10 4.5 10 4.5s-4.5 0-5.8.4a2 2 0 0 0-1.4 1.4A21 21 0 0 0 2.5 10c0 1.3.1 2.6.3 3.7a2 2 0 0 0 1.4 1.4c1.3.4 5.8.4 5.8.4s4.5 0 5.8-.4a2 2 0 0 0 1.4-1.4c.2-1.1.3-2.4.3-3.7 0-1.3-.1-2.6-.3-3.7zM8.5 12.3V7.7L12.6 10l-4.1 2.3z"/></svg>
-          </span>
-          <span class="tile-label">YouTube</span>
-        </button>
-        <button class="shortcut-tile" type="button" data-quick-url="https://github.com">
-          <span class="tile-icon tile-gh">
-            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 16.5v-2.4c0-.7.2-1.3.6-1.6-2-.2-4.1-1-4.1-4.4 0-1 .3-1.8.9-2.4-.1-.2-.4-1.1.1-2.4 0 0 .8-.2 2.5 1a8.6 8.6 0 0 1 4.6 0c1.7-1.2 2.5-1 2.5-1 .5 1.3.2 2.2.1 2.4.6.6.9 1.4.9 2.4 0 3.4-2.1 4.2-4.1 4.4.4.3.6 1 .6 1.8v2.2"/></svg>
-          </span>
-          <span class="tile-label">GitHub</span>
-        </button>
-        <button class="shortcut-tile" type="button" data-quick-url="https://es.wikipedia.org">
-          <span class="tile-icon tile-wiki">
-            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5l2.8 9 2.6-7.2L11 14.5l2.8-9M13.8 5.5H17M3 5.5h3"/></svg>
-          </span>
-          <span class="tile-label">Wikipedia</span>
-        </button>
-        <button class="shortcut-tile" type="button" data-quick-url="http://127.0.0.1:7860">
-          <span class="tile-icon tile-millm">
-            <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15.5V4.5l6 6.2 6-6.2v11"/></svg>
-          </span>
-          <span class="tile-label">MiLLM Studio</span>
-        </button>
-      </div>
+      <div id="shortcutGrid" class="shortcut-grid" aria-label="Accesos rápidos"></div>
 
       <div class="tool-pills">
-        <button class="tool-pill" type="button" data-open-settings="modules">Módulos IA</button>
-        <button class="tool-pill" type="button" data-open-settings="wasm">Sandbox WASM</button>
-        <button class="tool-pill" type="button" data-open-settings="vault">Bóveda</button>
+        <button class="tool-pill accent-pill" type="button" id="btnStageOpenAi">Configurar IA y Personalizar Lienzo</button>
+        <button class="tool-pill" type="button" data-open-settings="privacy">Modo Eco GPU</button>
+        <button class="tool-pill" type="button" data-open-settings="modules">Módulos</button>
+        <button class="tool-pill" type="button" id="btnStageReopenTab" title="Ctrl+Shift+T">Reabrir pestaña</button>
         <button class="tool-pill" type="button" id="btnStageConsole">Consola</button>
       </div>
     </div>
@@ -130,11 +211,11 @@
       <div class="settings-title-wrap">
         <strong>Ajustes</strong>
         <nav class="settings-tabs" role="tablist" aria-label="Secciones de ajustes">
-          <button class="stab active" type="button" role="tab" data-stab="modules" aria-selected="true">Módulos e IA</button>
-          <button class="stab" type="button" role="tab" data-stab="wasm" aria-selected="false">Dev · WASM</button>
-          <button class="stab" type="button" role="tab" data-stab="vault" aria-selected="false">Bóveda</button>
+          <button class="stab active" type="button" role="tab" data-stab="privacy" aria-selected="true">Rendimiento y Buscador</button>
+          <button class="stab" type="button" role="tab" data-stab="modules" aria-selected="false">Módulos e IA</button>
+          <button class="stab" type="button" role="tab" data-stab="vault" aria-selected="false">Bóveda Avanzada</button>
+          <button class="stab" type="button" role="tab" data-stab="wasm" aria-selected="false">Sandbox WASM</button>
           <button class="stab" type="button" role="tab" data-stab="backup" aria-selected="false">Backup</button>
-          <button class="stab" type="button" role="tab" data-stab="privacy" aria-selected="false">Privacidad y Feedback</button>
         </nav>
       </div>
       <div class="settings-actions">
@@ -144,28 +225,128 @@
     </header>
 
     <div class="settings-body">
-      <div class="stab-pane" data-pane="modules">
+      <div class="stab-pane" data-pane="privacy">
+        <div class="card">
+          <div class="card-head">
+            <strong>Motor Eco GPU, Procesos y Red QUIC</strong>
+            <span id="perfRestartBadge" class="module-state state-trial hidden">Reiniciá el navegador para aplicar el nuevo modo GPU</span>
+          </div>
+          <div class="form-grid three-col">
+            <label class="field">
+              <span>Perfil de GPU y Procesos</span>
+              <select id="gpuModeSelect">
+                <option value="eco" selected>Eco 4 GB · H.264 Hardware + máx. 3 procesos (Recomendado)</option>
+                <option value="software">Ahorro Extremo · 0% GPU (Renderizado solo por CPU)</option>
+                <option value="normal">Normal · Sin límite de procesos (PCs de 8+ GB RAM)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Arquitectura de Red</span>
+              <select id="networkModeSelect">
+                <option value="direct" selected>Directa HTTP/3 QUIC + Caché 256 MB + Escudo Nativo (Rápida)</option>
+                <option value="proxy">Proxy TCP Local Loopback (Inspección HTTP/CONNECT)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Suspensión de pestañas (Tab Sleeping)</span>
+              <select id="sleepTimeoutSelect">
+                <option value="60">1 minuto (ahorro máximo)</option>
+                <option value="90">90 segundos</option>
+                <option value="120" selected>2 minutos (recomendado 4 GB)</option>
+                <option value="300">5 minutos</option>
+                <option value="900">15 minutos</option>
+                <option value="1800">30 minutos</option>
+              </select>
+            </label>
+          </div>
+          <label class="inline-check">
+            <input id="chkBuiltinShield" type="checkbox" checked />
+            <span>Escudo Anti-Ads y Trackers integrado (bloquea 26 redes publicitarias sin frenar YouTube ni GitHub)</span>
+          </label>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><strong>Buscador, Marcadores e Historial</strong></div>
+          <div class="form-grid">
+            <label class="field">
+              <span>Buscador predeterminado (también podés usar <code>!g</code>, <code>!yt</code>, <code>!ddg</code>, <code>!gh</code>, <code>!w</code>)</span>
+              <select id="searchEngineSelect">
+                <option value="google" selected>Google</option>
+                <option value="youtube">YouTube</option>
+                <option value="duckduckgo">DuckDuckGo</option>
+                <option value="github">GitHub</option>
+                <option value="wikipedia">Wikipedia</option>
+                <option value="bing">Bing</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-actions">
+            <button id="btnRefreshHistory" class="btn-mini" type="button">Actualizar historial</button>
+            <button id="btnRefreshDownloads" class="btn-mini" type="button">Ver descargas</button>
+            <button id="btnClearHistory" class="btn-mini danger-mini" type="button">Borrar historial</button>
+          </div>
+          <div id="historyList" class="history-list"></div>
+          <div id="downloadsList" class="history-list hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <strong>Telemetría de fallos (Opt-in · desactivada por defecto)</strong>
+            <span id="telemetryBadge" class="module-state state-trial">Desactivada</span>
+          </div>
+          <label class="inline-check">
+            <input id="chkTelemetry" type="checkbox" />
+            <span>Habilitar reportes sanitizados sin URLs, cookies ni API keys</span>
+          </label>
+          <pre id="telemetryPreview" class="code-preview"></pre>
+          <div class="row-actions">
+            <button id="btnOpenCrashReport" class="btn-mini" type="button">Preparar reporte en GitHub</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><strong>Sugerir función</strong></div>
+          <div class="form-grid">
+            <label class="field"><span>Título</span><input id="fbTitle" type="text" placeholder="ej. Sincronización con Obsidian" /></label>
+          </div>
+          <div class="install-row">
+            <textarea id="fbDesc" rows="3" placeholder="Describí la mejora..."></textarea>
+            <div class="row-actions">
+              <button id="btnSuggestOpen" class="btn primary" type="button">Abrir en GitHub</button>
+              <button id="btnSuggestCopy" class="btn" type="button">Copiar plantilla</button>
+              <span id="fbMsg" class="module-msg" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stab-pane hidden" data-pane="modules">
         <div class="card">
           <div class="card-head">
             <strong>Generar módulo con IA</strong>
-            <span class="muted small">Compatible con /v1/chat/completions (MiLLM Studio, Ollama, OpenAI, Gemini, DeepSeek, OpenRouter)</span>
+            <span class="muted small">Compatible con DeepSeek, Claude, OpenAI, Gemini, OpenRouter, Groq, Mistral, xAI y servidores locales</span>
           </div>
           <div class="form-grid">
             <label class="field">
-              <span>Perfil de Bóveda o servidor local</span>
+              <span>Proveedor guardado, perfil de Bóveda o servidor local</span>
               <select id="aiProfileSelect">
+                <option value="quick:deepseek">IA Rápida: DeepSeek</option>
+                <option value="quick:claude">IA Rápida: Claude (Anthropic)</option>
+                <option value="quick:openai">IA Rápida: OpenAI</option>
+                <option value="quick:gemini">IA Rápida: Gemini</option>
+                <option value="quick:openrouter">IA Rápida: OpenRouter</option>
                 <option value="__local_millm__">Local: MiLLM Studio (127.0.0.1:7860)</option>
                 <option value="__local_ollama__">Local: Ollama (127.0.0.1:11434)</option>
                 <option value="__local_llama__">Local: llama.cpp (127.0.0.1:8080)</option>
               </select>
             </label>
             <label class="field">
-              <span>Modelo</span>
+              <span>Modelo (para servidor local)</span>
               <input id="aiLocalModel" type="text" value="millm-local" placeholder="ej. millm-local / qwen2.5-coder:7b" />
             </label>
           </div>
           <div class="install-row">
-            <textarea id="aiPromptInput" rows="3" placeholder="Describí la función que querés crear..."></textarea>
+            <textarea id="aiPromptInput" rows="3" placeholder="Describí la extensión o bloqueo que querés crear..."></textarea>
             <div class="row-actions">
               <button id="btnAiGenerate" class="btn primary" type="button">Generar e instalar (Trial)</button>
               <span id="aiMsg" class="module-msg" role="status" aria-live="polite"></span>
@@ -176,7 +357,7 @@
         <div class="card">
           <div class="card-head">
             <strong>Instalar JSON manual (<code>millm_module.json</code>)</strong>
-            <span class="muted small">Todo módulo entra en cuarentena (Trial) hasta aprobar permisos.</span>
+            <span class="muted small">Todo módulo manual entra en cuarentena (Trial) hasta aprobar permisos.</span>
           </div>
           <div class="install-row">
             <textarea id="moduleJson" rows="4" spellcheck="false" placeholder="Pegá acá el millm_module.json..."></textarea>
@@ -236,11 +417,11 @@
       <div class="stab-pane hidden" data-pane="vault">
         <div class="card">
           <div class="card-head">
-            <strong>Bóveda local de API Keys (AES-256-GCM + Argon2id)</strong>
+            <strong>Bóveda con frase maestra (AES-256-GCM + Argon2id)</strong>
             <span id="vaultBadge" class="module-state state-trial">Bloqueada</span>
           </div>
           <p class="settings-note muted">
-            Las claves se cifran en <code>vault.millm.enc</code> y nunca se devuelven en texto plano a la interfaz.
+            Opcional: para uso diario podés cargar tus API Keys de DeepSeek, Claude, OpenAI, Gemini y OpenRouter directamente desde el botón <strong>IA · Lienzo</strong> de la barra superior. Usá esta Bóveda si además querés perfiles bloqueados con frase maestra manual.
           </p>
           <div class="row-actions">
             <input id="vaultPassphrase" class="grow-input" type="password" placeholder="Frase maestra (mínimo 6 caracteres)..." autocomplete="off" />
@@ -252,21 +433,23 @@
 
         <div id="vaultEditor" class="card hidden">
           <div class="card-head">
-            <strong>Guardar perfil de proveedor IA</strong>
+            <strong>Guardar perfil en Bóveda</strong>
             <div class="preset-row">
-              <button class="btn-mini" type="button" data-vault-preset="millm-studio">MiLLM Studio</button>
-              <button class="btn-mini" type="button" data-vault-preset="ollama">Ollama</button>
+              <button class="btn-mini" type="button" data-vault-preset="deepseek">DeepSeek</button>
+              <button class="btn-mini" type="button" data-vault-preset="claude">Claude</button>
               <button class="btn-mini" type="button" data-vault-preset="openai">OpenAI</button>
               <button class="btn-mini" type="button" data-vault-preset="gemini">Gemini</button>
-              <button class="btn-mini" type="button" data-vault-preset="deepseek">DeepSeek</button>
               <button class="btn-mini" type="button" data-vault-preset="openrouter">OpenRouter</button>
+              <button class="btn-mini" type="button" data-vault-preset="groq">Groq</button>
+              <button class="btn-mini" type="button" data-vault-preset="millm-studio">MiLLM Studio</button>
+              <button class="btn-mini" type="button" data-vault-preset="ollama">Ollama</button>
             </div>
           </div>
           <div class="form-grid">
-            <label class="field"><span>ID del perfil</span><input id="vpId" type="text" placeholder="ej. deepseek-main" /></label>
-            <label class="field"><span>Proveedor</span><input id="vpProvider" type="text" placeholder="deepseek / openai / gemini" /></label>
-            <label class="field"><span>Endpoint</span><input id="vpEndpoint" type="text" placeholder="https://api.deepseek.com/v1/chat/completions" /></label>
-            <label class="field"><span>Modelo</span><input id="vpModel" type="text" placeholder="deepseek-chat" /></label>
+            <label class="field"><span>ID del perfil</span><input id="vpId" type="text" placeholder="ej. claude-work" /></label>
+            <label class="field"><span>Proveedor</span><input id="vpProvider" type="text" placeholder="claude / deepseek / openai / gemini" /></label>
+            <label class="field"><span>Endpoint</span><input id="vpEndpoint" type="text" placeholder="https://api.anthropic.com/v1/messages" /></label>
+            <label class="field"><span>Modelo</span><input id="vpModel" type="text" placeholder="claude-3-7-sonnet-latest" /></label>
           </div>
           <label class="field">
             <span>API Key (opcional para modelos locales)</span>
@@ -307,73 +490,12 @@
         </div>
         <p id="backupMsg" class="module-msg" role="status" aria-live="polite"></p>
       </div>
-
-      <div class="stab-pane hidden" data-pane="privacy">
-        <div class="card">
-          <div class="card-head"><strong>Buscador, Memoria e Historial</strong></div>
-          <div class="form-grid">
-            <label class="field">
-              <span>Buscador predeterminado</span>
-              <select id="searchEngineSelect">
-                <option value="google" selected>Google</option>
-                <option value="duckduckgo">DuckDuckGo</option>
-                <option value="youtube">YouTube</option>
-                <option value="bing">Bing</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>Tab Sleeping automático</span>
-              <select id="sleepTimeoutSelect">
-                <option value="60">1 minuto (ahorro extremo)</option>
-                <option value="300" selected>5 minutos (recomendado)</option>
-                <option value="900">15 minutos</option>
-                <option value="1800">30 minutos</option>
-              </select>
-            </label>
-          </div>
-          <div class="row-actions">
-            <button id="btnRefreshHistory" class="btn-mini" type="button">Ver historial</button>
-            <button id="btnClearHistory" class="btn-mini danger-mini" type="button">Borrar historial</button>
-          </div>
-          <div id="historyList" class="history-list"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <strong>Telemetría de fallos (Opt-in · desactivada por defecto)</strong>
-            <span id="telemetryBadge" class="module-state state-trial">Desactivada</span>
-          </div>
-          <label class="inline-check">
-            <input id="chkTelemetry" type="checkbox" />
-            <span>Habilitar reportes sanitizados sin URLs, cookies ni API keys</span>
-          </label>
-          <pre id="telemetryPreview" class="code-preview"></pre>
-          <div class="row-actions">
-            <button id="btnOpenCrashReport" class="btn-mini" type="button">Preparar reporte en GitHub</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head"><strong>Sugerir función</strong></div>
-          <div class="form-grid">
-            <label class="field"><span>Título</span><input id="fbTitle" type="text" placeholder="ej. Marcadores rápidos" /></label>
-          </div>
-          <div class="install-row">
-            <textarea id="fbDesc" rows="3" placeholder="Describí la mejora..."></textarea>
-            <div class="row-actions">
-              <button id="btnSuggestOpen" class="btn primary" type="button">Abrir en GitHub</button>
-              <button id="btnSuggestCopy" class="btn" type="button">Copiar plantilla</button>
-              <span id="fbMsg" class="module-msg" role="status" aria-live="polite"></span>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   </section>
 
   <section id="consolePanel" class="console hidden" aria-label="Consola interna">
     <header class="console-head">
-      <strong>Consola interna · Proxy &amp; Watchdog</strong>
+      <strong>Consola interna · Escudo, Red y Sandbox</strong>
       <div class="console-actions">
         <button id="btnClearConsole" class="btn-mini" type="button">Limpiar</button>
         <button id="btnCloseConsole" class="btn-mini" type="button" aria-label="Cerrar consola">Cerrar</button>

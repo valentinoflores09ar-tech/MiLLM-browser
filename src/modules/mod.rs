@@ -31,6 +31,7 @@ pub fn is_module_message(message: &UiMessage) -> bool {
         message,
         UiMessage::ListModules
             | UiMessage::InstallModule { .. }
+            | UiMessage::InstallAndActivateModule { .. }
             | UiMessage::SetModuleEnabled { .. }
             | UiMessage::PromoteModule { .. }
             | UiMessage::RollbackModule { .. }
@@ -74,6 +75,28 @@ pub fn handle(
                     let entry = ctx
                         .console
                         .warn(format!("No se pudo instalar el módulo: {err}"), ctx.now);
+                    events.push(CoreEvent::Log { entry });
+                    events.push(CoreEvent::ModuleError { message: err });
+                }
+            }
+        }
+        UiMessage::InstallAndActivateModule { manifest_json } => {
+            match manager.install_and_activate(ctx.db, &manifest_json, ctx.now) {
+                Ok(view) => {
+                    let entry = ctx.console.info(
+                        format!(
+                            "Módulo «{}» {} instalado y activado (Trusted).",
+                            view.name, view.version
+                        ),
+                        ctx.now,
+                    );
+                    events.push(CoreEvent::Log { entry });
+                    changed = true;
+                }
+                Err(err) => {
+                    let entry = ctx
+                        .console
+                        .warn(format!("No se pudo activar el módulo: {err}"), ctx.now);
                     events.push(CoreEvent::Log { entry });
                     events.push(CoreEvent::ModuleError { message: err });
                 }

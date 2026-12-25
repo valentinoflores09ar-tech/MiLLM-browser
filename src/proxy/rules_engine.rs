@@ -18,6 +18,50 @@ use std::path::Path;
 
 pub const RULES_FILE: &str = "net_rules.json";
 
+/// Dominios publicitarios y de rastreo de alto ruido que el Escudo Nativo
+/// bloquea por defecto (sin romper GitHub, YouTube, Google Search ni CDNs).
+const BUILTIN_SHIELD_PATTERNS: &[&str] = &[
+    "||doubleclick.net^",
+    "||googlesyndication.com^",
+    "||googleadservices.com^",
+    "||adservice.google.com^",
+    "||adnxs.com^",
+    "||taboola.com^",
+    "||outbrain.com^",
+    "||criteo.com^",
+    "||criteo.net^",
+    "||rubiconproject.com^",
+    "||pubmatic.com^",
+    "||openx.net^",
+    "||casalemedia.com^",
+    "||advertising.com^",
+    "||adsystem.com^",
+    "||moatads.com^",
+    "||scorecardresearch.com^",
+    "||quantserve.com^",
+    "||hotjar.com^",
+    "||popads.net^",
+    "||propellerads.com^",
+    "||adsterra.com^",
+    "||exoclick.com^",
+    "||mgid.com^",
+    "||teads.tv^",
+    "||smartadserver.com^",
+];
+
+/// Devuelve las reglas base del Escudo Anti-Ads/Trackers integrado.
+pub fn builtin_shield_rules() -> Vec<NetRule> {
+    BUILTIN_SHIELD_PATTERNS
+        .iter()
+        .enumerate()
+        .map(|(idx, pat)| NetRule {
+            id: Some(format!("shield-{}", idx + 1)),
+            action: NetAction::Block,
+            pattern: (*pat).to_string(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NetAction {
@@ -105,6 +149,32 @@ impl RulesEngine {
         let mut rules = self.rules.clone();
         rules.extend(extra.iter().cloned());
         Self { rules }
+    }
+
+    /// Lista de patrones activos para sincronizar el Escudo JS (`fetch`/`XHR`) en `sdk.js`.
+    pub fn patterns(&self) -> Vec<String> {
+        self.rules.iter().map(|r| r.pattern.clone()).collect()
+    }
+
+    /// Extrae el host de una URL HTTP/HTTPS y verifica si alguna regla la bloquea.
+    pub fn match_url(&self, url: &str) -> Option<(String, String)> {
+        let (_, rest) = url.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+            after_bracket.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean_host.is_empty() {
+            return None;
+        }
+        self.match_block(&clean_host, url)
+            .map(|rule| (clean_host, rule.pattern.clone()))
     }
 
     /// Devuelve la primera regla de bloqueo que coincide con `host` y `url`.
@@ -243,5 +313,21 @@ mod tests {
         let b = RulesEngine::from_json_str(r#"[{"action":"block","pattern":"ads.com"}]"#).expect("json");
         assert_eq!(b.len(), 1);
         assert!(RulesEngine::from_json_str("{no es json").is_err());
+    }
+
+    #[test]
+    fn escudo_integrado_bloquea_trackers_y_respeta_sitios_normales() {
+        let shield = RulesEngine::from_rules(builtin_shield_rules());
+        assert!(shield.len() >= 20);
+        assert!(shield
+            .match_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js")
+            .is_some());
+        assert!(shield
+            .match_url("https://stats.g.doubleclick.net/r/collect")
+            .is_some());
+        assert!(shield.match_url("https://github.com/rust-lang/rust").is_none());
+        assert!(shield
+            .match_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .is_none());
     }
 }

@@ -23,27 +23,32 @@ use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::Deserialize;
-use tao::dpi::LogicalSize as TaoLogicalSize;
+use tao::dpi::{LogicalPosition as TaoLogicalPosition, LogicalSize as TaoLogicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
+use tokio::sync::oneshot;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::ai_client::{self, AiRequestConfig, GeneratedModule};
+use crate::ai_client::{
+    self, AiChatResult, AiRequestConfig, CanvasPatch, GeneratedModule, PageContextInput,
+};
 use crate::core::app_state::AppState;
 use crate::core::console::Console;
 use crate::core::ipc::{
-    self, CoreEvent, DispatchContext, DownloadItemView, HistoryItemView, ShellAction, UiMessage,
+    self, BookmarkItemView, CoreEvent, DispatchContext, DownloadItemView, HistoryItemView,
+    PerfSettingsView, ShellAction, UiMessage,
 };
 use crate::core::safe_mode::{self, CrashState};
 use crate::modules::{self, ModuleHandleCtx, ModuleManager};
+use crate::proxy::rules_engine::builtin_shield_rules;
 use crate::proxy::{self, ProxyEvent, RulesEngine};
 use crate::sandbox::{self, SandboxRegistry, SandboxRunReport, SandboxVerdict};
 use crate::storage::backup;
 use crate::storage::db::Db;
 use crate::telemetry::{self, TelemetryStatus, DEFAULT_GITHUB_REPO};
-use crate::vault::Vault;
+use crate::vault::{QuickAiStore, Vault};
 
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/styles.css");
@@ -67,6 +72,7 @@ enum UserEvent {
     ContentNav,
     Proxy,
     AiResult,
+    AiChatResult,
     WasmResult,
 }
 
@@ -87,6 +93,10 @@ enum ContentNavEvent {
     NewTab {
         url: String,
     },
+    Blocked {
+        host: String,
+        rule: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +107,19 @@ enum ContentSdkMessage {
         #[serde(default)]
         module_id: Option<String>,
         message: String,
+    },
+    SdkShieldBlocked {
+        host: String,
+        rule: String,
+    },
+    SdkPageContext {
+        req_id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        text: String,
     },
     SdkStorageGet {
         req_id: String,
@@ -150,6 +173,60 @@ pub struct InitialPayload {
 /// Punto de extensión para el atajo Shift del Modo Seguro.
 pub fn is_shift_held() -> bool {
     false
+}
+
+pub fn normalize_gpu_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "software" | "cpu" | "zero_gpu" => "software",
+        "normal" | "high" | "performance" => "normal",
+        _ => "eco",
+    }
+}
+
+pub fn normalize_network_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "proxy" | "tcp" | "loopback" => "proxy",
+        _ => "direct",
+    }
+}
+
+/// Argumentos de motor Chromium/WebView2 optimizados para cada perfil de hardware.
+pub fn webview2_args_for_mode(mode: &str) -> &'static str {
+    match normalize_gpu_mode(mode) {
+        "software" => {
+            "--disable-gpu --disable-gpu-compositing --process-per-site --renderer-process-limit=3 \
+             --disk-cache-size=268435456 --media-cache-size=67108864 --enable-quic \
+             --disable-background-networking \
+             --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
+             --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
+        }
+        "normal" => {
+            "--disk-cache-size=536870912 --enable-quic \
+             --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter"
+        }
+        _ => {
+            "--process-per-site --renderer-process-limit=3 --disk-cache-size=268435456 \
+             --media-cache-size=67108864 --enable-quic --enable-zero-copy \
+             --disable-background-networking \
+             --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
+             --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
+        }
+    }
+}
+
+/// Configura las variables de entorno del motor WebView antes de crear hilos o ventanas.
+pub fn apply_startup_webview_flags(mode: &str) {
+    let norm = normalize_gpu_mode(mode);
+    let flags = webview2_args_for_mode(norm);
+    let _ = flags;
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", flags);
+    }
+    #[cfg(target_os = "linux")]
+    if norm == "software" && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
 }
 
 fn chrome_html() -> String {
@@ -262,9 +339,13 @@ impl WebViewHost {
 
 struct BrowserShell {
     host: WebViewHost,
-    _chrome_ctx: WebContext,
-    content_ctx: WebContext,
-    private_ctx: WebContext,
+    /// Un único `WebContext` compartido para el Chrome UI + pestañas normales en modo Directo QUIC
+    /// (reduce procesos `msedgewebview2.exe` y elimina el segundo `--type=gpu-process`).
+    profile_ctx: WebContext,
+    /// Contextos creados perezosamente (0 MB si el usuario no abre modo privado ni proxy TCP).
+    private_ctx: Option<WebContext>,
+    proxy_content_ctx: Option<WebContext>,
+    proxy_private_ctx: Option<WebContext>,
     chrome_webview: WebView,
     tab_views: HashMap<String, WebView>,
     layout: ChromeLayout,
@@ -278,14 +359,22 @@ struct BrowserShell {
     crash_state: CrashState,
     safe_mode: bool,
 
+    startup_gpu_mode: String,
+    gpu_mode: String,
+    network_mode: String,
+    builtin_shield: bool,
+    zoom_percent: u32,
+
     base_rules: RulesEngine,
     rules: Arc<RwLock<RulesEngine>>,
     proxy_addr: Option<SocketAddr>,
     proxy_addr_str: Option<String>,
+    proxy_tx: mpsc::Sender<ProxyEvent>,
 
     modules: ModuleManager,
     module_tokens: HashMap<String, String>,
     vault: Vault,
+    quick_ai: QuickAiStore,
     wasm_registry: SandboxRegistry,
 
     runtime: Option<tokio::runtime::Runtime>,
@@ -295,7 +384,10 @@ struct BrowserShell {
     content_ipc_tx: mpsc::Sender<(String, String)>,
     content_nav_tx: mpsc::Sender<ContentNavEvent>,
     ai_tx: mpsc::Sender<Result<GeneratedModule, String>>,
+    ai_chat_tx: mpsc::Sender<Result<AiChatResult, String>>,
     wasm_tx: mpsc::Sender<SandboxRunReport>,
+    pending_page_ctx: HashMap<String, oneshot::Sender<PageContextInput>>,
+    page_ctx_seq: u64,
 }
 
 impl BrowserShell {
@@ -425,7 +517,11 @@ impl BrowserShell {
     fn create_tab_webview(&mut self, tab_id: &str, url: &str, private: bool, now: u64) {
         let rect = self.current_content_rect();
         let visible = self.content_area_visible() && self.state.active_tab_id() == Some(tab_id);
-        let proxy_addr = self.proxy_addr;
+        let use_proxy = self.network_mode == "proxy" && self.proxy_addr.is_some();
+        let proxy_addr = if use_proxy { self.proxy_addr } else { None };
+        let init_script = self.build_page_init_script();
+        let nav_rules = Arc::clone(&self.rules);
+        let data_dir = self.data_dir.clone();
 
         let ipc_tx = self.content_ipc_tx.clone();
         let ipc_wake = self.event_proxy.clone();
@@ -445,11 +541,19 @@ impl BrowserShell {
 
         let nav_tx_new = self.content_nav_tx.clone();
         let nav_wake_new = self.event_proxy.clone();
+        let nav_rules_new = Arc::clone(&self.rules);
 
-        let ctx = if private {
-            &mut self.private_ctx
-        } else {
-            &mut self.content_ctx
+        let ctx: &mut WebContext = match (private, use_proxy) {
+            (false, false) => &mut self.profile_ctx,
+            (true, false) => self
+                .private_ctx
+                .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_private")))),
+            (false, true) => self
+                .proxy_content_ctx
+                .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_content_proxy")))),
+            (true, true) => self
+                .proxy_private_ctx
+                .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_private_proxy")))),
         };
         let mut builder = WebViewBuilder::with_web_context(ctx)
             .with_url(url)
@@ -459,7 +563,7 @@ impl BrowserShell {
             .with_incognito(private)
             .with_clipboard(true)
             .with_devtools(cfg!(debug_assertions))
-            .with_initialization_script(PAGE_SDK)
+            .with_initialization_script(&init_script)
             .with_ipc_handler(move |req| {
                 let body = req.body().clone();
                 if ipc_tx.send((ipc_tab.clone(), body)).is_ok() {
@@ -472,17 +576,34 @@ impl BrowserShell {
                     || target_url.starts_with("about:")
                     || target_url.starts_with("blob:")
                     || target_url.starts_with("data:");
-                if allowed
-                    && nav_tx_policy
-                        .send(ContentNavEvent::Navigating {
-                            tab_id: nav_tab_policy.clone(),
-                            url: target_url,
-                        })
-                        .is_ok()
+                if !allowed {
+                    return false;
+                }
+                if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                    let blocked = match nav_rules.read() {
+                        Ok(g) => g.match_url(&target_url),
+                        Err(p) => p.into_inner().match_url(&target_url),
+                    };
+                    if let Some((host, rule)) = blocked {
+                        if nav_tx_policy
+                            .send(ContentNavEvent::Blocked { host, rule })
+                            .is_ok()
+                        {
+                            let _ = nav_wake_policy.send_event(UserEvent::ContentNav);
+                        }
+                        return false;
+                    }
+                }
+                if nav_tx_policy
+                    .send(ContentNavEvent::Navigating {
+                        tab_id: nav_tab_policy.clone(),
+                        url: target_url,
+                    })
+                    .is_ok()
                 {
                     let _ = nav_wake_policy.send_event(UserEvent::ContentNav);
                 }
-                allowed
+                true
             })
             .with_on_page_load_handler(move |event, loaded_url| {
                 let finished = matches!(event, PageLoadEvent::Finished);
@@ -509,12 +630,26 @@ impl BrowserShell {
                 }
             })
             .with_new_window_req_handler(move |target_url| {
-                if (target_url.starts_with("http://") || target_url.starts_with("https://"))
-                    && nav_tx_new
+                if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                    let blocked = match nav_rules_new.read() {
+                        Ok(g) => g.match_url(&target_url),
+                        Err(p) => p.into_inner().match_url(&target_url),
+                    };
+                    if let Some((host, rule)) = blocked {
+                        if nav_tx_new
+                            .send(ContentNavEvent::Blocked { host, rule })
+                            .is_ok()
+                        {
+                            let _ = nav_wake_new.send_event(UserEvent::ContentNav);
+                        }
+                        return false;
+                    }
+                    if nav_tx_new
                         .send(ContentNavEvent::NewTab { url: target_url })
                         .is_ok()
-                {
-                    let _ = nav_wake_new.send_event(UserEvent::ContentNav);
+                    {
+                        let _ = nav_wake_new.send_event(UserEvent::ContentNav);
+                    }
                 }
                 false
             });
@@ -675,7 +810,10 @@ impl BrowserShell {
                             }
                         }
                     }
-                self.inject_dom_scripts_for_tab(&tab_id, &url, now);
+                    self.inject_dom_scripts_for_tab(&tab_id, &url, now);
+                    if self.zoom_percent != 100 {
+                        self.apply_zoom_to_tab(&tab_id);
+                    }
                 }
                 let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                 self.push_event(&snap, now);
@@ -701,6 +839,12 @@ impl BrowserShell {
                 self.push_event(&snap, now);
                 self.navigate_tab_webview(&tab.id, &url, now);
                 self.sync_window_title();
+            }
+            ContentNavEvent::Blocked { host, rule } => {
+                self.log_and_push_warn(
+                    format!("Escudo nativo bloqueó {host} («{rule}»)"),
+                    now,
+                );
             }
         }
     }
@@ -755,6 +899,24 @@ impl BrowserShell {
                 let clean: String = message.chars().take(MAX_SDK_LOG_CHARS).collect();
                 let prefix = module_id.as_deref().unwrap_or(tab_id);
                 self.log_and_push_info(format!("[SDK:{prefix}] {clean}"), now);
+            }
+            ContentSdkMessage::SdkShieldBlocked { host, rule } => {
+                let clean_host: String = host.chars().take(120).collect();
+                let clean_rule: String = rule.chars().take(120).collect();
+                self.log_and_push_warn(
+                    format!("Escudo JS bloqueó {clean_host} («{clean_rule}»)"),
+                    now,
+                );
+            }
+            ContentSdkMessage::SdkPageContext {
+                req_id,
+                url,
+                title,
+                text,
+            } => {
+                if let Some(tx) = self.pending_page_ctx.remove(&req_id) {
+                    let _ = tx.send(PageContextInput { url, title, text });
+                }
             }
             ContentSdkMessage::SdkStorageGet {
                 req_id,
@@ -899,11 +1061,156 @@ impl BrowserShell {
         }
     }
 
-    fn recompose_proxy_rules(&self) -> usize {
-        let composed = if self.safe_mode {
-            self.base_rules.clone()
+    fn effective_base_rules(&self) -> RulesEngine {
+        if self.builtin_shield {
+            self.base_rules.extended_with(&builtin_shield_rules())
         } else {
-            self.base_rules.extended_with(&self.modules.active_net_rules())
+            self.base_rules.clone()
+        }
+    }
+
+    fn proxy_label(&self) -> String {
+        if self.network_mode == "proxy" {
+            self.proxy_addr_str
+                .clone()
+                .unwrap_or_else(|| "desactivado".to_string())
+        } else {
+            "nativo-quic".to_string()
+        }
+    }
+
+    fn build_page_init_script(&self) -> String {
+        let patterns = match self.rules.read() {
+            Ok(g) => g.patterns(),
+            Err(p) => p.into_inner().patterns(),
+        };
+        let eco_gpu = self.gpu_mode != "normal";
+        let cfg_json = serde_json::to_string(&serde_json::json!({
+            "eco_gpu": eco_gpu,
+            "rules": patterns,
+        }))
+        .unwrap_or_else(|_| "{\"eco_gpu\":true,\"rules\":[]}".to_string());
+        format!("window.__MILLM_BOOT_CFG = {cfg_json};\n{PAGE_SDK}")
+    }
+
+    fn ensure_proxy_started(&mut self, now: u64) {
+        if self.network_mode != "proxy" || self.proxy_addr.is_some() {
+            return;
+        }
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
+        match proxy::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(std_listener) => {
+                let local = std_listener.local_addr().ok();
+                let rules_for_proxy = Arc::clone(&self.rules);
+                let wake = self.event_proxy.clone();
+                let proxy_tx = self.proxy_tx.clone();
+                rt.handle().spawn(async move {
+                    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<ProxyEvent>();
+                    let forward = tokio::spawn(async move {
+                        while let Some(ev) = tok_rx.recv().await {
+                            if proxy_tx.send(ev).is_err() {
+                                break;
+                            }
+                            let _ = wake.send_event(UserEvent::Proxy);
+                        }
+                    });
+                    proxy::serve(std_listener, rules_for_proxy, tok_tx).await;
+                    forward.abort();
+                });
+                self.proxy_addr = local;
+                self.proxy_addr_str = local.map(|a| a.to_string());
+                if let Some(ref addr) = self.proxy_addr_str {
+                    self.log_and_push_info(
+                        format!("Proxy TCP local iniciado bajo demanda en {addr}."),
+                        now,
+                    );
+                }
+            }
+            Err(err) => {
+                self.log_and_push_warn(format!("No se pudo abrir proxy TCP local: {err}"), now);
+            }
+        }
+    }
+
+    fn bookmarks_snapshot(&self) -> Vec<BookmarkItemView> {
+        self.db
+            .as_ref()
+            .and_then(|db| db.list_bookmarks(120).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(url, title, created_at)| BookmarkItemView {
+                url,
+                title,
+                created_at,
+            })
+            .collect()
+    }
+
+    fn perf_settings_view(&self) -> PerfSettingsView {
+        PerfSettingsView {
+            gpu_mode: self.gpu_mode.clone(),
+            network_mode: self.network_mode.clone(),
+            builtin_shield: self.builtin_shield,
+            restart_needed: self.gpu_mode != self.startup_gpu_mode,
+        }
+    }
+
+    fn apply_zoom_to_tab(&self, tab_id: &str) {
+        if let Some(wv) = self.tab_views.get(tab_id) {
+            let js = format!(
+                "try{{if(document&&document.documentElement){{document.documentElement.style.zoom='{}%';}}}}catch(_){{}}",
+                self.zoom_percent
+            );
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn inject_active_tab_scripts(&mut self, now: u64) {
+        let active_pair = self
+            .state
+            .active_tab_id()
+            .and_then(|id| self.state.tab(id))
+            .map(|t| (t.id.clone(), t.url.clone()));
+        if let Some((tid, url)) = active_pair.filter(|(_, u)| is_web_url(u)) {
+            self.inject_dom_scripts_for_tab(&tid, &url, now);
+        }
+    }
+
+    fn request_active_page_context(&mut self) -> Option<oneshot::Receiver<PageContextInput>> {
+        let active_id = self.state.active_tab_id()?.to_string();
+        let wv = self.tab_views.get(&active_id)?;
+        self.page_ctx_seq = self.page_ctx_seq.saturating_add(1);
+        let req_id = format!("pctx-{}", self.page_ctx_seq);
+        let req_json = serde_json::to_string(&req_id).ok()?;
+        let (tx, rx) = oneshot::channel();
+        let js = format!(
+            "(function(){{\n\
+              try{{\n\
+                var txt=(document.body&&document.body.innerText)?String(document.body.innerText).slice(0,6000):'';\n\
+                if(window.ipc&&typeof window.ipc.postMessage==='function'){{\n\
+                  window.ipc.postMessage(JSON.stringify({{type:'sdk_page_context',req_id:{req_json},url:String(location.href||''),title:String(document.title||''),text:txt}}));\n\
+                }}\n\
+              }}catch(_){{\n\
+                try{{window.ipc.postMessage(JSON.stringify({{type:'sdk_page_context',req_id:{req_json},url:'',title:'',text:''}}));}}catch(__){{}}\n\
+              }}\n\
+            }})();"
+        );
+        if wv.evaluate_script(&js).is_ok() {
+            self.pending_page_ctx.insert(req_id, tx);
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    fn recompose_proxy_rules(&self) -> usize {
+        let base = self.effective_base_rules();
+        let composed = if self.safe_mode {
+            base
+        } else {
+            base.extended_with(&self.modules.active_net_rules())
         };
         let total = composed.len();
         match self.rules.write() {
@@ -945,14 +1252,23 @@ impl BrowserShell {
 
         // 2) Motor de módulos (Fase 3)
         if modules::is_module_message(&message) {
+            let inject_now = matches!(
+                &message,
+                UiMessage::InstallAndActivateModule { .. }
+                    | UiMessage::PromoteModule { .. }
+                    | UiMessage::SetModuleEnabled { enabled: true, .. }
+            );
             let blocked_by_safe_mode = self.safe_mode
                 && matches!(
                     &message,
                     UiMessage::InstallModule { .. }
+                        | UiMessage::InstallAndActivateModule { .. }
                         | UiMessage::PromoteModule { .. }
                         | UiMessage::RollbackModule { .. }
                         | UiMessage::SetModuleEnabled { enabled: true, .. }
                 );
+            let effective_base = self.effective_base_rules();
+            let proxy_label = self.proxy_label();
             let events = if blocked_by_safe_mode {
                 let entry = self.console.warn(
                     "Modo Seguro activo: no se pueden instalar ni activar módulos en esta sesión.",
@@ -973,8 +1289,8 @@ impl BrowserShell {
                     console: &mut self.console,
                     now,
                     rules: &self.rules,
-                    base: &self.base_rules,
-                    proxy_addr: self.proxy_addr_str.as_deref(),
+                    base: &effective_base,
+                    proxy_addr: Some(proxy_label.as_str()),
                 };
                 modules::handle(message, &mut self.modules, &mut mctx)
             } else {
@@ -984,6 +1300,9 @@ impl BrowserShell {
             };
             for ev in &events {
                 self.push_event(ev, now);
+            }
+            if inject_now && !self.safe_mode {
+                self.inject_active_tab_scripts(now);
             }
             return;
         }
@@ -1039,6 +1358,335 @@ impl BrowserShell {
                     })
                     .collect();
                 self.push_event(&CoreEvent::DownloadsList { items }, now);
+            }
+            UiMessage::ListBookmarks => {
+                let items = self.bookmarks_snapshot();
+                self.push_event(&CoreEvent::BookmarksList { items }, now);
+            }
+            UiMessage::ToggleBookmark { url, title } => {
+                let clean_url = url.trim().to_string();
+                if let Some(db) = self.db.as_ref().filter(|_| is_history_url(&clean_url)) {
+                    let already = db.is_bookmarked(&clean_url).unwrap_or(false);
+                    if already {
+                        let _ = db.remove_bookmark(&clean_url);
+                        self.log_and_push_info(
+                            format!("Marcador eliminado: {clean_url}"),
+                            now,
+                        );
+                    } else {
+                        let clean_title = if title.trim().is_empty() {
+                            clean_url.clone()
+                        } else {
+                            title.trim().chars().take(120).collect()
+                        };
+                        let _ = db.upsert_bookmark(&clean_url, &clean_title, now as i64);
+                        self.log_and_push_info(
+                            format!("Marcador guardado: {clean_title}"),
+                            now,
+                        );
+                    }
+                }
+                let items = self.bookmarks_snapshot();
+                self.push_event(&CoreEvent::BookmarksList { items }, now);
+            }
+            UiMessage::RemoveBookmark { url } => {
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.remove_bookmark(url.trim());
+                }
+                let items = self.bookmarks_snapshot();
+                self.push_event(&CoreEvent::BookmarksList { items }, now);
+            }
+            UiMessage::ZoomTab { direction } => {
+                self.zoom_percent = match direction.trim().to_ascii_lowercase().as_str() {
+                    "in" | "up" | "+" => (self.zoom_percent + 10).min(200),
+                    "out" | "down" | "-" => self.zoom_percent.saturating_sub(10).max(50),
+                    _ => 100,
+                };
+                if let Some(aid) = self.state.active_tab_id().map(str::to_string) {
+                    self.apply_zoom_to_tab(&aid);
+                }
+                self.push_event(
+                    &CoreEvent::ZoomChanged {
+                        percent: self.zoom_percent,
+                    },
+                    now,
+                );
+            }
+            UiMessage::FindInPage { query, backwards } => {
+                let trimmed = query.trim();
+                let active_id = self.state.active_tab_id().map(str::to_string);
+                if let Some((wv, q_json)) = active_id
+                    .filter(|_| !trimmed.is_empty())
+                    .and_then(|aid| self.tab_views.get(&aid))
+                    .zip(serde_json::to_string(trimmed).ok())
+                {
+                    let back = if backwards { "true" } else { "false" };
+                    let js =
+                        format!("try{{window.find({q_json},false,{back},true);}}catch(_){{}}");
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            UiMessage::GetPerfSettings => {
+                let settings = self.perf_settings_view();
+                self.push_event(&CoreEvent::PerfSettings { settings }, now);
+            }
+            UiMessage::SetPerfSettings {
+                gpu_mode,
+                network_mode,
+                builtin_shield,
+            } => {
+                let next_gpu = normalize_gpu_mode(&gpu_mode).to_string();
+                let next_net = normalize_network_mode(&network_mode).to_string();
+                let net_changed = self.network_mode != next_net;
+                let shield_changed = self.builtin_shield != builtin_shield;
+                self.gpu_mode = next_gpu;
+                self.network_mode = next_net;
+                self.builtin_shield = builtin_shield;
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.set_setting("gpu_mode", &self.gpu_mode);
+                    let _ = db.set_setting("network_mode", &self.network_mode);
+                    let _ = db.set_setting(
+                        "builtin_shield",
+                        if self.builtin_shield { "1" } else { "0" },
+                    );
+                }
+                let total_rules = self.recompose_proxy_rules();
+                if self.network_mode == "proxy" {
+                    self.ensure_proxy_started(now);
+                }
+                if net_changed || shield_changed {
+                    self.tab_views.clear();
+                    self.sync_tab_views();
+                }
+                let settings = self.perf_settings_view();
+                self.push_event(&CoreEvent::PerfSettings { settings }, now);
+                self.push_event(
+                    &CoreEvent::ProxyInfo {
+                        address: self.proxy_label(),
+                        rules: total_rules,
+                    },
+                    now,
+                );
+                self.log_and_push_info(
+                    format!(
+                        "Rendimiento actualizado · GPU={} · Red={} · Escudo={} ({total_rules} reglas)",
+                        self.gpu_mode, self.network_mode, self.builtin_shield
+                    ),
+                    now,
+                );
+            }
+            UiMessage::QuickAiGet => {
+                let status = self.quick_ai.status_view();
+                self.push_event(
+                    &CoreEvent::QuickAiStatus {
+                        status: Box::new(status),
+                    },
+                    now,
+                );
+            }
+            UiMessage::QuickAiSave {
+                provider,
+                endpoint,
+                model,
+                api_key,
+            } => {
+                match self.quick_ai.save_provider(
+                    &provider,
+                    endpoint.as_deref(),
+                    model.as_deref(),
+                    api_key.as_deref(),
+                ) {
+                    Ok(status) => {
+                        self.log_and_push_info(
+                            format!(
+                                "Proveedor IA «{}» configurado y cifrado localmente.",
+                                status.active_provider
+                            ),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::QuickAiStatus {
+                                status: Box::new(status),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            &CoreEvent::Error {
+                                message: format!("Configuración IA: {err}"),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::QuickAiSetActive { provider } => {
+                match self.quick_ai.set_active(&provider) {
+                    Ok(status) => {
+                        self.push_event(
+                            &CoreEvent::QuickAiStatus {
+                                status: Box::new(status),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            &CoreEvent::Error {
+                                message: err.to_string(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::QuickAiClearKey { provider } => {
+                match self.quick_ai.clear_provider_key(&provider) {
+                    Ok(status) => {
+                        self.log_and_push_info(
+                            format!("API Key eliminada para «{provider}»."),
+                            now,
+                        );
+                        self.push_event(
+                            &CoreEvent::QuickAiStatus {
+                                status: Box::new(status),
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            &CoreEvent::Error {
+                                message: err.to_string(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::AiChatSend {
+                provider,
+                profile_id,
+                history,
+                include_page,
+            } => {
+                let resolved_cfg: Result<AiRequestConfig, String> =
+                    if let Some(pid) = profile_id.filter(|s| !s.trim().is_empty()) {
+                        self.vault
+                            .resolve_profile(pid.trim())
+                            .map(|p| AiRequestConfig {
+                                provider: p.provider.clone(),
+                                endpoint: p.endpoint.clone(),
+                                model: p.model.clone(),
+                                api_key: p.api_key.clone(),
+                            })
+                            .map_err(|e| e.to_string())
+                    } else {
+                        let p = self.quick_ai.resolve(provider.as_deref());
+                        Ok(AiRequestConfig {
+                            provider: p.provider.clone(),
+                            endpoint: p.endpoint.clone(),
+                            model: p.model.clone(),
+                            api_key: p.api_key.clone(),
+                        })
+                    };
+
+                match resolved_cfg {
+                    Ok(cfg) => {
+                        let page_rx = if include_page {
+                            self.request_active_page_context()
+                        } else {
+                            None
+                        };
+                        let fallback_page = if include_page && page_rx.is_none() {
+                            self.state
+                                .active_tab_id()
+                                .and_then(|id| self.state.tab(id))
+                                .filter(|t| is_web_url(&t.url))
+                                .map(|t| PageContextInput {
+                                    url: t.url.clone(),
+                                    title: t.title.clone(),
+                                    text: String::new(),
+                                })
+                        } else {
+                            None
+                        };
+                        let tx = self.ai_chat_tx.clone();
+                        let wake = self.event_proxy.clone();
+                        if let Some(rt) = self.runtime.as_ref() {
+                            rt.handle().spawn(async move {
+                                let page_ctx = match page_rx {
+                                    Some(rx) => tokio::time::timeout(
+                                        Duration::from_millis(750),
+                                        rx,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .or(fallback_page),
+                                    None => fallback_page,
+                                };
+                                let res = ai_client::chat_assistant(&cfg, &history, page_ctx)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                if tx.send(res).is_ok() {
+                                    let _ = wake.send_event(UserEvent::AiChatResult);
+                                }
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            &CoreEvent::AiChatResponse {
+                                ok: false,
+                                result: None,
+                                error: Some(err),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::CanvasGet => {
+                let canvas_json = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.get_setting("custom_canvas_json").ok().flatten())
+                    .filter(|s| !s.trim().is_empty());
+                self.push_event(&CoreEvent::CanvasState { canvas_json }, now);
+            }
+            UiMessage::CanvasSave { canvas_json } => {
+                let sanitized = serde_json::from_str::<CanvasPatch>(&canvas_json)
+                    .ok()
+                    .and_then(ai_client::sanitize_canvas_patch)
+                    .and_then(|p| serde_json::to_string(&p).ok());
+                if let Some(clean_json) = sanitized {
+                    if let Some(db) = self.db.as_ref() {
+                        let _ = db.set_setting("custom_canvas_json", &clean_json);
+                    }
+                    self.push_event(
+                        &CoreEvent::CanvasState {
+                            canvas_json: Some(clean_json),
+                        },
+                        now,
+                    );
+                } else {
+                    self.push_event(
+                        &CoreEvent::Error {
+                            message: "Configuración de Lienzo inválida o rechazada por seguridad."
+                                .to_string(),
+                        },
+                        now,
+                    );
+                }
+            }
+            UiMessage::CanvasReset => {
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.set_setting("custom_canvas_json", "");
+                }
+                self.log_and_push_info("Lienzo visual restaurado al diseño original.", now);
+                self.push_event(&CoreEvent::CanvasState { canvas_json: None }, now);
             }
             UiMessage::VaultStatus => {
                 let status = self.vault.status_view();
@@ -1110,6 +1758,7 @@ impl BrowserShell {
             },
             UiMessage::AiGenerateModule {
                 profile_id,
+                quick_provider,
                 endpoint,
                 model,
                 prompt,
@@ -1130,19 +1779,29 @@ impl BrowserShell {
                         self.vault
                             .resolve_profile(pid.trim())
                             .map(|p| AiRequestConfig {
+                                provider: p.provider.clone(),
                                 endpoint: p.endpoint.clone(),
                                 model: p.model.clone(),
                                 api_key: p.api_key.clone(),
                             })
                             .map_err(|e| e.to_string())
+                    } else if let Some(qp) = quick_provider.filter(|s| !s.trim().is_empty()) {
+                        let p = self.quick_ai.resolve(Some(qp.trim()));
+                        Ok(AiRequestConfig {
+                            provider: p.provider.clone(),
+                            endpoint: p.endpoint.clone(),
+                            model: p.model.clone(),
+                            api_key: p.api_key.clone(),
+                        })
                     } else if let (Some(ep), Some(m)) = (endpoint, model) {
                         Ok(AiRequestConfig {
+                            provider: "local".to_string(),
                             endpoint: ep,
                             model: m,
                             api_key: None,
                         })
                     } else {
-                        Err("Seleccioná un perfil de la Bóveda o indicá un endpoint local (p. ej. MiLLM Studio :7860 / Ollama) y modelo.".to_string())
+                        Err("Seleccioná un proveedor en IA · Lienzo, un perfil de Bóveda o un servidor local.".to_string())
                     };
 
                 match resolved_cfg {
@@ -1285,10 +1944,7 @@ impl BrowserShell {
                         );
                         self.push_event(
                             &CoreEvent::ProxyInfo {
-                                address: self
-                                    .proxy_addr_str
-                                    .clone()
-                                    .unwrap_or_else(|| "desactivado".to_string()),
+                                address: self.proxy_label(),
                                 rules: total_rules,
                             },
                             now,
@@ -1560,11 +2216,12 @@ impl BrowserShell {
                     _ => None,
                 };
 
+                let proxy_label = self.proxy_label();
                 let ctx = DispatchContext {
                     safe_mode: self.safe_mode,
                     version: env!("CARGO_PKG_VERSION"),
                     now,
-                    proxy_addr: self.proxy_addr_str.as_deref(),
+                    proxy_addr: Some(proxy_label.as_str()),
                     proxy_rules: rules_len(&self.rules),
                 };
                 let events = ipc::dispatch(other, &mut self.state, &mut self.console, ctx);
@@ -1679,6 +2336,44 @@ impl BrowserShell {
         }
     }
 
+    fn handle_ai_chat_result(&mut self, res: Result<AiChatResult, String>, now: u64) {
+        match res {
+            Ok(chat_res) => {
+                if chat_res.canvas_patch.is_some() {
+                    self.log_and_push_info(
+                        "Copiloto IA preparó una personalización del Lienzo Vivo.",
+                        now,
+                    );
+                }
+                if let Some(ref mod_name) = chat_res.module_name {
+                    self.log_and_push_info(
+                        format!("Copiloto IA preparó el módulo «{mod_name}»."),
+                        now,
+                    );
+                }
+                self.push_event(
+                    &CoreEvent::AiChatResponse {
+                        ok: true,
+                        result: Some(Box::new(chat_res)),
+                        error: None,
+                    },
+                    now,
+                );
+            }
+            Err(err) => {
+                self.log_and_push_warn(format!("Chat IA: {err}"), now);
+                self.push_event(
+                    &CoreEvent::AiChatResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(err),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
     fn handle_wasm_result(&mut self, report: SandboxRunReport, now: u64) {
         if let Err(err) = self.wasm_registry.record_report(&report) {
             self.log_and_push_warn(format!("[WASM] Error guardando reporte: {err}"), now);
@@ -1761,12 +2456,36 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         state.new_tab(initial, now);
     }
 
-    // --- Reglas base + Motor de módulos (Fase 3) ---
+    // --- Preferencias de rendimiento (GPU Eco / Red QUIC / Escudo integrado) ---
+    let gpu_mode = db
+        .get_setting("gpu_mode")
+        .ok()
+        .flatten()
+        .map(|s| normalize_gpu_mode(&s).to_string())
+        .unwrap_or_else(|| "eco".to_string());
+    let network_mode = db
+        .get_setting("network_mode")
+        .ok()
+        .flatten()
+        .map(|s| normalize_network_mode(&s).to_string())
+        .unwrap_or_else(|| "direct".to_string());
+    let builtin_shield = db
+        .get_setting("builtin_shield")
+        .ok()
+        .flatten()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
+    // --- Reglas base + Escudo integrado + Motor de módulos (Fase 3) ---
     let (base_rules, rules_err) = RulesEngine::load(&data_dir);
     if let Some(err) = rules_err {
         console.warn(err, now);
     }
-    let base_count = base_rules.len();
+    let effective_base = if builtin_shield {
+        base_rules.extended_with(&builtin_shield_rules())
+    } else {
+        base_rules.clone()
+    };
 
     let (mut modules, mod_warnings) = ModuleManager::new(data_dir.clone(), &db);
     for warning in mod_warnings {
@@ -1783,14 +2502,14 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let module_rules = modules.active_net_rules().len();
     let module_widgets = modules.active_widgets().len();
     let initial_rules = if safe_mode {
-        base_rules.clone()
+        effective_base
     } else {
-        base_rules.extended_with(&modules.active_net_rules())
+        effective_base.extended_with(&modules.active_net_rules())
     };
     let rules = Arc::new(RwLock::new(initial_rules));
     console.info(
         format!(
-            "Módulos: {installed} instalados · activos: reglas {module_rules}, widgets {module_widgets} · net_rules totales: {}",
+            "Motor listo · GPU={gpu_mode} · Red={network_mode} · Módulos: {installed} (reglas {module_rules}, widgets {module_widgets}) · Escudo total: {} reglas",
             rules_len(&rules)
         ),
         now,
@@ -1807,68 +2526,104 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let event_proxy = event_loop.create_proxy();
 
-    // --- Proxy local (127.0.0.1, puerto libre) ---
+    // --- Proxy TCP loopback solo cuando el usuario elige network_mode == "proxy" ---
+    // Por defecto ("direct") usa HTTP/3 QUIC nativo + Caché de 256 MB + Escudo Nativo sin doble copia TCP.
     let (proxy_tx, proxy_rx) = mpsc::channel::<ProxyEvent>();
-    let proxy_addr: Option<SocketAddr> = match proxy::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
-        Ok(std_listener) => {
-            let local = std_listener.local_addr().ok();
-            let rules_for_proxy = Arc::clone(&rules);
-            let wake = event_proxy.clone();
-            runtime.handle().spawn(async move {
-                let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<ProxyEvent>();
-                let forward = tokio::spawn(async move {
-                    while let Some(ev) = tok_rx.recv().await {
-                        if proxy_tx.send(ev).is_err() {
-                            break;
+    let proxy_addr: Option<SocketAddr> = if network_mode == "proxy" {
+        match proxy::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(std_listener) => {
+                let local = std_listener.local_addr().ok();
+                let rules_for_proxy = Arc::clone(&rules);
+                let wake = event_proxy.clone();
+                let proxy_tx_worker = proxy_tx.clone();
+                runtime.handle().spawn(async move {
+                    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<ProxyEvent>();
+                    let forward = tokio::spawn(async move {
+                        while let Some(ev) = tok_rx.recv().await {
+                            if proxy_tx_worker.send(ev).is_err() {
+                                break;
+                            }
+                            let _ = wake.send_event(UserEvent::Proxy);
                         }
-                        let _ = wake.send_event(UserEvent::Proxy);
-                    }
+                    });
+                    proxy::serve(std_listener, rules_for_proxy, tok_tx).await;
+                    forward.abort();
                 });
-                proxy::serve(std_listener, rules_for_proxy, tok_tx).await;
-                forward.abort();
-            });
-            local
+                local
+            }
+            Err(err) => {
+                console.warn(format!("Proxy TCP local no disponible: {err}"), now);
+                None
+            }
         }
-        Err(err) => {
-            console.warn(format!("Proxy local no disponible: {err}"), now);
-            None
-        }
+    } else {
+        None
     };
     let proxy_addr_str = proxy_addr.map(|addr| addr.to_string());
-    match &proxy_addr_str {
-        Some(addr) => console.info(
+    if network_mode == "proxy" {
+        match &proxy_addr_str {
+            Some(addr) => console.info(
+                format!(
+                    "Proxy TCP local en {addr} · reglas activas: {}",
+                    rules_len(&rules)
+                ),
+                now,
+            ),
+            None => console.warn(
+                "Proxy TCP local no disponible; operando con Escudo Nativo.",
+                now,
+            ),
+        };
+    } else {
+        console.info(
             format!(
-                "Proxy local en {addr} · reglas net_rules: {} (base {base_count} + módulos {module_rules})",
+                "Red directa HTTP/3 QUIC + Caché 256 MB activa · Escudo Nativo con {} reglas.",
                 rules_len(&rules)
             ),
             now,
-        ),
-        None => console.warn(
-            "Proxy local desactivado: las reglas net_rules no se aplican.",
-            now,
-        ),
-    };
+        );
+    }
 
-    // --- Ventana nativa + WebViewHost ---
-    let window = WindowBuilder::new()
+    // --- Ventana nativa ajustada y centrada según el monitor real (1600×900 / 1366×768) ---
+    let monitor_opt = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next());
+    let mut win_builder = WindowBuilder::new()
         .with_title("MiLLM Browser")
-        .with_inner_size(TaoLogicalSize::new(1200.0, 820.0))
-        .with_min_inner_size(TaoLogicalSize::new(720.0, 480.0))
+        .with_min_inner_size(TaoLogicalSize::new(720.0, 480.0));
+    if let Some(mon) = monitor_opt {
+        let scale = mon.scale_factor();
+        let mon_size = mon.size().to_logical::<f64>(scale);
+        let mon_pos = mon.position().to_logical::<f64>(scale);
+        let safe_max_w = (mon_size.width - 64.0).max(720.0);
+        let safe_max_h = (mon_size.height - 112.0).max(480.0);
+        let target_w = 1240.0_f64.min(safe_max_w);
+        let target_h = 760.0_f64.min(safe_max_h);
+        let usable_h = (mon_size.height - 48.0).max(target_h + 32.0);
+        let pos_x = mon_pos.x + ((mon_size.width - target_w) / 2.0).max(10.0);
+        let pos_y = mon_pos.y + ((usable_h - target_h - 32.0) / 2.0).max(10.0);
+        win_builder = win_builder
+            .with_inner_size(TaoLogicalSize::new(target_w, target_h))
+            .with_position(TaoLogicalPosition::new(pos_x, pos_y));
+    } else {
+        win_builder = win_builder.with_inner_size(TaoLogicalSize::new(1180.0, 720.0));
+    }
+
+    let window = win_builder
         .build(&event_loop)
         .context("no se pudo crear la ventana nativa (tao)")?;
     let host = WebViewHost::new(window)?;
     let initial_size = host.logical_size();
 
-    // --- WebContexts aislados (evita conflicto ERROR_INVALID_STATE de WebView2 con proxy) ---
-    let mut chrome_ctx = WebContext::new(Some(data_dir.join("wv_chrome")));
-    let content_ctx = WebContext::new(Some(data_dir.join("wv_content")));
-    let private_ctx = WebContext::new(Some(data_dir.join("wv_private")));
+    // --- Un solo WebContext compartido (`wv_profile`) para Chrome UI + pestañas normales QUIC ---
+    // Los contextos privado y proxy se inicializan perezosamente solo si el usuario los abre.
+    let mut profile_ctx = WebContext::new(Some(data_dir.join("wv_profile")));
 
     // --- WebView del Chrome UI (SIN PAGE_SDK y SIN proxy) ---
     let (chrome_ipc_tx, chrome_ipc_rx) = mpsc::channel::<String>();
     let chrome_wake = event_proxy.clone();
 
-    let chrome_builder = WebViewBuilder::with_web_context(&mut chrome_ctx)
+    let chrome_builder = WebViewBuilder::with_web_context(&mut profile_ctx)
         .with_html(chrome_html())
         .with_bounds(full_rect(initial_size.0, initial_size.1))
         .with_visible(true)
@@ -1888,21 +2643,24 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let (content_ipc_tx, content_ipc_rx) = mpsc::channel::<(String, String)>();
     let (content_nav_tx, content_nav_rx) = mpsc::channel::<ContentNavEvent>();
     let (ai_tx, ai_rx) = mpsc::channel::<Result<GeneratedModule, String>>();
+    let (ai_chat_tx, ai_chat_rx) = mpsc::channel::<Result<AiChatResult, String>>();
     let (wasm_tx, wasm_rx) = mpsc::channel::<SandboxRunReport>();
 
     let vault = Vault::new(data_dir.clone());
+    let quick_ai = QuickAiStore::load(data_dir.clone());
     let wasm_registry = SandboxRegistry::load(data_dir.clone());
 
     console.info(
-        "MiLLM Browser listo (Fases 1–5): Multi-WebView, Tab Sleeping, Proxy net_rules, SDK window.MiLLM, Módulos, Bóveda AES-256-GCM, Cliente IA, Backup cifrado y Sandbox WASM.",
+        "MiLLM Browser listo: Contexto WebView2 unificado, Eco GPU H.264, Escudo QUIC, Multi-IA (DeepSeek/Claude/OpenAI/Gemini/OpenRouter/Local), Lienzo Vivo y Sandbox WASM.",
         now,
     );
 
     let mut shell = BrowserShell {
         host,
-        _chrome_ctx: chrome_ctx,
-        content_ctx,
-        private_ctx,
+        profile_ctx,
+        private_ctx: None,
+        proxy_content_ctx: None,
+        proxy_private_ctx: None,
         chrome_webview,
         tab_views: HashMap::new(),
         layout: ChromeLayout::default(),
@@ -1914,13 +2672,20 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         data_dir,
         crash_state,
         safe_mode,
+        startup_gpu_mode: gpu_mode.clone(),
+        gpu_mode,
+        network_mode,
+        builtin_shield,
+        zoom_percent: 100,
         base_rules,
         rules,
         proxy_addr,
         proxy_addr_str,
+        proxy_tx,
         modules,
         module_tokens: HashMap::new(),
         vault,
+        quick_ai,
         wasm_registry,
         runtime: Some(runtime),
         event_proxy,
@@ -1928,7 +2693,10 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         content_ipc_tx,
         content_nav_tx,
         ai_tx,
+        ai_chat_tx,
         wasm_tx,
+        pending_page_ctx: HashMap::new(),
+        page_ctx_seq: 0,
     };
 
     // Si vino una URL por CLI, cargar su WebView hijo desde el arranque.
@@ -1983,6 +2751,12 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                     shell.handle_ai_result(res, now);
                 }
             }
+            Event::UserEvent(UserEvent::AiChatResult) => {
+                while let Ok(res) = ai_chat_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_ai_chat_result(res, now);
+                }
+            }
             Event::UserEvent(UserEvent::WasmResult) => {
                 while let Ok(report) = wasm_rx.try_recv() {
                     let now = crate::core::now_unix();
@@ -2015,4 +2789,27 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_webview2_cubren_eco_software_y_normal() {
+        assert_eq!(normalize_gpu_mode("ECO"), "eco");
+        assert_eq!(normalize_gpu_mode("software"), "software");
+        assert_eq!(normalize_gpu_mode("normal"), "normal");
+        assert_eq!(normalize_network_mode("proxy"), "proxy");
+        assert_eq!(normalize_network_mode("direct"), "direct");
+
+        let eco = webview2_args_for_mode("eco");
+        assert!(eco.contains("--renderer-process-limit=3"));
+        assert!(eco.contains("--enable-quic"));
+        assert!(!eco.contains("--disable-gpu "));
+
+        let sw = webview2_args_for_mode("software");
+        assert!(sw.contains("--disable-gpu"));
+        assert!(sw.contains("--disable-gpu-compositing"));
+    }
 }

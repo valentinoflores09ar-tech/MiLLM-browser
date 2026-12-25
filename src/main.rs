@@ -117,6 +117,14 @@ fn run() -> anyhow::Result<()> {
         state.set_search_engine(&engine);
     }
 
+    // Configurar flags de bajo consumo GPU/RAM en WebView2 / WebKit2GTK antes de iniciar hilos.
+    let gpu_mode = db
+        .get_setting("gpu_mode")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "eco".to_string());
+    shell::window::apply_startup_webview_flags(&gpu_mode);
+
     // URL posicional opcional: `millm-browser https://example.com`.
     let start_url = args.iter().find(|a| !a.starts_with("--")).cloned();
 

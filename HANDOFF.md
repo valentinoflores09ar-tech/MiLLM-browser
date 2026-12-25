@@ -1,8 +1,13 @@
-# Handoff — MiLLM Browser (Fases 1–5 completas)
+# Handoff — MiLLM Browser (v1.2 · Eco GPU + Multi-IA + Lienzo Vivo)
 
-- **Fecha:** 2026-12-22
-- **Estado:** **Fases 1, 2, 3, 4 y 5 implementadas completamente**, auditadas para compilación limpia en **Windows (WebView2)** y **Linux (GTK / X11 + Wayland)** con `cargo clippy --all-targets -- -D warnings`, cero `.unwrap()`/`.expect()` en producción, ícono optimizado e incrustado en Windows y workflow CI/CD cross-PC listo.
-- **Nota de entorno local:** Esta PC tiene 3.9 GB RAM y no tiene `rustc`/`cargo` instalados; la compilación, `cargo test` y empaquetado final se ejecutan en **GitHub Actions** (`.github/workflows/build-release.yml`) y/o **Google Colab (Linux)**.
+- **Fecha:** 2026-12-24
+- **Estado:** **Fases 1–5 + Overhaul v1.2 (Eco GPU, WebContext unificado, Red Directa QUIC + Escudo Nativo, Copiloto Multi-IA y Lienzo Vivo)** implementados y auditados para compilación limpia en **Windows (WebView2)** y **Linux (GTK / X11 + Wayland)** con `cargo clippy --all-targets -- -D warnings`, cero `.unwrap()`/`.expect()` en producción.
+- **Novedades v1.2:**
+  - **Eco GPU & RAM (< 4 GB):** un único `WebContext` compartido (`wv_profile`) para Chrome UI + pestañas normales (elimina el segundo árbol `msedgewebview2.exe` y el segundo `--type=gpu-process`), contextos perezosos (`wv_private`, `wv_content_proxy`), flags WebView2 `--process-per-site --renderer-process-limit=3 --enable-quic`, forzado de `H.264` por hardware en YouTube (sin `AV1/VP9` ni `#cinematics` canvas 60fps), ventana ajustada y centrada en monitores `1600×900` y Tab Sleeping por defecto en `120 s`.
+  - **Red Directa HTTP/3 QUIC + Escudo Nativo:** sin cuello de botella de proxy TCP loopback por defecto (proxy TCP de `64 KiB` disponible opt-in en Ajustes); Escudo Anti-Ads/Trackers de 26 dominios integrado en `with_navigation_handler` + `fetch`/`XHR`/`sendBeacon` en `ui/sdk.js`.
+  - **Copiloto Multi-IA + Lienzo Vivo (`IA · Lienzo`):** almacén rápido cifrado (`AES-256-GCM` en `quick_ai.millm.enc`) con soporte simultáneo de API Keys para **DeepSeek**, **Claude (Anthropic `/v1/messages` nativo)**, **OpenAI**, **Gemini**, **OpenRouter**, **Groq**, **Mistral**, **xAI (Grok)** y motores locales (**MiLLM Studio `:7860`**, **Ollama**, **llama.cpp**); personalización visual en vivo del navegador (`CanvasPatch` con botón *Deshacer* y presets en 1 clic), lectura de pestaña activa y activación de módulos `millm_module.json` en 1 clic.
+  - **Esenciales del navegador:** selector multi-motor (`Google`, `YouTube`, `DuckDuckGo`, `GitHub`, `Wikipedia`, `Bing`) + bangs (`!g`, `!yt`, `!ddg`, `!gh`, `!w`, `!b`), marcadores SQLite (`Ctrl+D` + barra `Ctrl+Shift+B`), autocompletado en omnibox, reabrir pestaña cerrada (`Ctrl+Shift+T`), búsqueda en página (`Ctrl+F`) y zoom (`Ctrl +`/`-`/`0`).
+- **Nota de entorno local:** Esta PC tiene 3.9 GB RAM y no tiene `rustc`/`cargo` instalados; la compilación, `cargo test` y empaquetado final se ejecutan en **GitHub Actions** (`.github/workflows/build-release.yml`) y/o **Google Colab (`notebooks/MiLLM_Build_All_Colab.ipynb`)**.
 
 ---
 

@@ -295,6 +295,53 @@ impl ModuleManager {
         Ok(view)
     }
 
+    /// Instala (o actualiza incluso la misma versión) y activa en 1 paso cuando el usuario
+    /// aprueba explícitamente desde el panel de IA. Rechaza permisos críticos no concedibles.
+    pub fn install_and_activate(
+        &mut self,
+        db: &Db,
+        raw: &str,
+        now: u64,
+    ) -> Result<ModuleView, String> {
+        let manifest = manifest::parse_and_validate(raw)?;
+        if manifest.permissions.iter().any(|p| p.is_critical()) {
+            return Err(
+                "El módulo solicita permisos críticos (cookies:read / net:modify_body); instalalo en cuarentena para revisarlo."
+                    .to_string(),
+            );
+        }
+        if !self.mods.contains_key(&manifest.id) && self.mods.len() >= MAX_MODULES {
+            return Err(format!(
+                "Se alcanzó el máximo de {MAX_MODULES} módulos instalados."
+            ));
+        }
+        let pretty = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("No se pudo serializar el manifiesto: {e}"))?;
+        let dir = self.module_dir(&manifest.id);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("No se pudo crear la carpeta del módulo: {e}"))?;
+        fs::write(dir.join(MANIFEST_FILE), &pretty)
+            .map_err(|e| format!("No se pudo guardar el manifiesto: {e}"))?;
+        db.add_script_revision(
+            &manifest.id,
+            &manifest.version,
+            &pretty,
+            now as i64,
+            SCRIPT_REVISIONS_KEEP,
+        )
+        .map_err(|e| format!("No se pudo guardar la revisión del módulo: {e}"))?;
+        db.set_module_state(&manifest.id, true, true, now as i64)
+            .map_err(|e| format!("No se pudo guardar el estado del módulo: {e}"))?;
+        let loaded = LoadedModule {
+            manifest,
+            status: ModuleStatus::Trusted,
+            enabled: true,
+        };
+        let view = view_of(&loaded);
+        self.mods.insert(loaded.manifest.id.clone(), loaded);
+        Ok(view)
+    }
+
     /// Confirmación explícita de permisos: pasa a `Trusted` y lo activa.
     pub fn promote(&mut self, db: &Db, id: &str, now: u64) -> Result<(), String> {
         if !self.mods.contains_key(id) {

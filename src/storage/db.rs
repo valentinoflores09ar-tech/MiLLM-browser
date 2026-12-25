@@ -96,6 +96,14 @@ impl Db {
                 value     TEXT NOT NULL,
                 PRIMARY KEY (module_id, key)
             );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                url        TEXT NOT NULL UNIQUE,
+                title      TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bookmarks_created ON bookmarks(created_at DESC);
             ",
         )?;
         Ok(())
@@ -134,9 +142,57 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM history", [])?)
     }
 
+    // ---------------------------------------------------------------- bookmarks
+
+    pub fn upsert_bookmark(&self, url: &str, title: &str, ts: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO bookmarks (url, title, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            params![url, title, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_bookmark(&self, url: &str) -> anyhow::Result<bool> {
+        let rows = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(rows > 0)
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> anyhow::Result<bool> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1",
+                params![url],
+                |_| Ok(true),
+            )
+            .optional()?;
+        Ok(found.unwrap_or(false))
+    }
+
+    pub fn list_bookmarks(&self, limit: u32) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, created_at FROM bookmarks ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     // ---------------------------------------------------------------- downloads
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn add_download(&self, url: &str, ts: i64) -> anyhow::Result<i64> {
         self.conn.execute(
             "INSERT INTO downloads (url, state, started_at) VALUES (?1, 'pending', ?2)",
@@ -145,7 +201,7 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn finish_download(
         &self,
         id: i64,
@@ -429,5 +485,25 @@ mod tests {
         db.module_kv_set("ads", "k2", "v2").expect("set");
         db.module_kv_clear("ads").expect("clear");
         assert_eq!(db.module_kv_get("ads", "k2").expect("get"), None);
+    }
+
+    #[test]
+    fn marcadores_upsert_consulta_y_borrado() {
+        let db = Db::open_in_memory().expect("db");
+        assert!(!db.is_bookmarked("https://github.com").expect("chk"));
+        db.upsert_bookmark("https://github.com", "GitHub", 100)
+            .expect("upsert");
+        db.upsert_bookmark("https://www.youtube.com", "YouTube", 200)
+            .expect("upsert2");
+        db.upsert_bookmark("https://github.com", "GitHub Code", 300)
+            .expect("update");
+        assert!(db.is_bookmarked("https://github.com").expect("chk2"));
+        let items = db.list_bookmarks(20).expect("list");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].0, "https://www.youtube.com");
+        assert_eq!(items[1].1, "GitHub Code");
+        assert!(db.remove_bookmark("https://github.com").expect("rm"));
+        assert!(!db.remove_bookmark("https://github.com").expect("rm2"));
+        assert!(!db.is_bookmarked("https://github.com").expect("chk3"));
     }
 }

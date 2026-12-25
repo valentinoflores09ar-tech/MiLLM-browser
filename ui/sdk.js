@@ -1,4 +1,4 @@
-// SDK de página de MiLLM Browser (window.MiLLM v1.0).
+// SDK de página de MiLLM Browser (window.MiLLM v1.0) + Escudo Nativo JS + Eco GPU H.264.
 // Se inyecta ÚNICAMENTE en WebViews de contenido mediante with_initialization_script
 // (nunca en la Chrome UI). Expone:
 //   - MiLLM.log(texto)
@@ -10,9 +10,14 @@
   "use strict";
   if (window.MiLLM && window.MiLLM.__pageSdk) return;
 
+  var bootCfg = (window.__MILLM_BOOT_CFG && typeof window.__MILLM_BOOT_CFG === "object")
+    ? window.__MILLM_BOOT_CFG
+    : { eco_gpu: true, rules: [] };
+  try { delete window.__MILLM_BOOT_CFG; } catch (_) {}
+
   var pending = Object.create(null);
   var seq = 0;
-  // Snapshot referencias nativas antes de que el script de la pagina pueda sobrescribirlas.
+  var shieldLogsSent = 0;
   var safeStringify = JSON.stringify;
   var safePostMessage =
     window.ipc && typeof window.ipc.postMessage === "function"
@@ -59,6 +64,149 @@
       document.addEventListener("DOMContentLoaded", apply, { once: true });
     }
   }
+
+  // ---------------- Eco GPU (YouTube H.264 QuickSync + sin Ambient Canvas 60fps) ----------------
+  (function applyEcoGpuOptimizations() {
+    if (!bootCfg || !bootCfg.eco_gpu) return;
+    var host = String(location.hostname || "").toLowerCase();
+    var isYouTube =
+      host === "youtube.com" ||
+      host.endsWith(".youtube.com") ||
+      host === "youtu.be" ||
+      host.endsWith(".youtube-nocookie.com");
+    if (!isYouTube) return;
+
+    function isHeavySoftwareCodec(mime) {
+      var m = String(mime || "").toLowerCase();
+      return m.indexOf("av01") !== -1 || m.indexOf("vp09") !== -1 || m.indexOf("vp9") !== -1;
+    }
+
+    try {
+      if (window.MediaSource && typeof window.MediaSource.isTypeSupported === "function") {
+        var origMse = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+        window.MediaSource.isTypeSupported = function (mime) {
+          if (isHeavySoftwareCodec(mime)) return false;
+          return origMse(mime);
+        };
+      }
+      if (window.HTMLMediaElement && window.HTMLMediaElement.prototype && typeof window.HTMLMediaElement.prototype.canPlayType === "function") {
+        var origCanPlay = window.HTMLMediaElement.prototype.canPlayType;
+        window.HTMLMediaElement.prototype.canPlayType = function (mime) {
+          if (isHeavySoftwareCodec(mime)) return "";
+          return origCanPlay.call(this, mime);
+        };
+      }
+    } catch (_) {}
+
+    // Desactiva el canvas difuminado 60fps (#cinematics Ambient Mode) que satura iGPUs integradas.
+    injectCss(
+      "#cinematics, #cinematics canvas, ytd-watch-flexy #cinematics, #cinematics-container { display: none !important; visibility: hidden !important; }",
+      "eco-youtube"
+    );
+  })();
+
+  // ---------------- Escudo Nativo JS (fetch / XHR / sendBeacon en modo QUIC) ----------------
+  (function applyNativeJsShield() {
+    var rawRules = Array.isArray(bootCfg.rules) ? bootCfg.rules : [];
+    if (!rawRules.length) return;
+
+    var domainRules = [];
+    var urlSubstrings = [];
+    for (var i = 0; i < rawRules.length; i++) {
+      var pat = String(rawRules[i] || "").trim().toLowerCase();
+      if (!pat || pat[0] === "#") continue;
+      if (pat.indexOf("||") === 0) {
+        var d = pat.slice(2).replace(/\^+$/, "");
+        if (d) domainRules.push({ domain: d, raw: rawRules[i] });
+      } else if (pat.indexOf("*.") === 0) {
+        var sd = pat.slice(2);
+        if (sd) domainRules.push({ domain: sd, raw: rawRules[i] });
+      } else if (pat.indexOf("/") !== -1 || pat.indexOf("*") !== -1) {
+        var frag = pat.replace(/^\*+|\*+$/g, "");
+        if (frag.length >= 4) urlSubstrings.push({ frag: frag, raw: rawRules[i] });
+      } else {
+        domainRules.push({ domain: pat, raw: rawRules[i] });
+      }
+    }
+    if (!domainRules.length && !urlSubstrings.length) return;
+
+    function matchBlocked(rawUrl) {
+      try {
+        var resolved = new URL(String(rawUrl || ""), location.href);
+        if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+        var h = resolved.hostname.toLowerCase();
+        for (var i = 0; i < domainRules.length; i++) {
+          var dom = domainRules[i].domain;
+          if (h === dom || (h.length > dom.length && h.endsWith("." + dom))) {
+            return { host: h, rule: domainRules[i].raw };
+          }
+        }
+        var full = resolved.href.toLowerCase();
+        for (var j = 0; j < urlSubstrings.length; j++) {
+          if (full.indexOf(urlSubstrings[j].frag) !== -1) {
+            return { host: h, rule: urlSubstrings[j].raw };
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function notifyBlocked(hit) {
+      if (shieldLogsSent >= 15) return;
+      shieldLogsSent += 1;
+      post({ type: "sdk_shield_blocked", host: hit.host, rule: hit.rule });
+    }
+
+    try {
+      if (typeof window.fetch === "function") {
+        var origFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          var urlStr = (typeof input === "string")
+            ? input
+            : (input && typeof input.url === "string" ? input.url : String(input || ""));
+          var hit = matchBlocked(urlStr);
+          if (hit) {
+            notifyBlocked(hit);
+            return Promise.reject(new TypeError("Blocked by MiLLM Shield"));
+          }
+          return origFetch(input, init);
+        };
+      }
+    } catch (_) {}
+
+    try {
+      if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+        var origOpen = window.XMLHttpRequest.prototype.open;
+        var origSend = window.XMLHttpRequest.prototype.send;
+        window.XMLHttpRequest.prototype.open = function (method, url) {
+          this.__millmBlocked = matchBlocked(url);
+          if (this.__millmBlocked) {
+            notifyBlocked(this.__millmBlocked);
+            return origOpen.call(this, method, "about:blank", true);
+          }
+          return origOpen.apply(this, arguments);
+        };
+        window.XMLHttpRequest.prototype.send = function () {
+          if (this.__millmBlocked) return;
+          return origSend.apply(this, arguments);
+        };
+      }
+    } catch (_) {}
+
+    try {
+      if (navigator && typeof navigator.sendBeacon === "function") {
+        var origBeacon = navigator.sendBeacon.bind(navigator);
+        navigator.sendBeacon = function (url, data) {
+          var hit = matchBlocked(url);
+          if (hit) {
+            notifyBlocked(hit);
+            return false;
+          }
+          return origBeacon(url, data);
+        };
+      }
+    } catch (_) {}
+  })();
 
   function sendLog(moduleId, message) {
     var text = String(message == null ? "" : message);

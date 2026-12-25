@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::proxy::rules_engine::RulesEngine;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+const TUNNEL_BUF_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Eventos que el proxy manda a la Consola Interna / UI.
@@ -320,7 +321,13 @@ async fn handle_connect(
                 return;
             }
             // Túnel bidireccional (sin inspeccionar TLS). Termina cuando alguno cierra.
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut upstream,
+                TUNNEL_BUF_BYTES,
+                TUNNEL_BUF_BYTES,
+            )
+            .await;
         }
         Ok(Err(err)) => {
             let _ = events.send(ProxyEvent::Error(format!("CONNECT {host}:{port}: {err}")));
@@ -415,7 +422,13 @@ async fn handle_http(
             return;
         }
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut upstream,
+                TUNNEL_BUF_BYTES,
+                TUNNEL_BUF_BYTES,
+            )
+            .await;
 }
 
 #[cfg(test)]

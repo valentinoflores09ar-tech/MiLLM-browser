@@ -1,4 +1,4 @@
-// MiLLM Browser — Chrome UI (v1.1.0).
+// MiLLM Browser — Chrome UI (v1.2 · Eco GPU + Multi-IA + Lienzo Vivo).
 // Comunica con el núcleo Rust por IPC nativo de wry: window.ipc.postMessage(JSON).
 // Rust responde invocando window.__millmRecv(evento).
 (() => {
@@ -9,11 +9,27 @@
 
   const SEARCH_ENGINES = {
     google: { label: "Google", short: "G", url: (q) => "https://www.google.com/search?q=" + encodeURIComponent(q) },
-    duckduckgo: { label: "DuckDuckGo", short: "DDG", url: (q) => "https://duckduckgo.com/?q=" + encodeURIComponent(q) },
     youtube: { label: "YouTube", short: "YT", url: (q) => "https://www.youtube.com/results?search_query=" + encodeURIComponent(q) },
+    duckduckgo: { label: "DuckDuckGo", short: "DDG", url: (q) => "https://duckduckgo.com/?q=" + encodeURIComponent(q) },
+    github: { label: "GitHub", short: "GH", url: (q) => "https://github.com/search?q=" + encodeURIComponent(q) },
+    wikipedia: { label: "Wikipedia", short: "W", url: (q) => "https://es.wikipedia.org/w/index.php?search=" + encodeURIComponent(q) },
     bing: { label: "Bing", short: "B", url: (q) => "https://www.bing.com/search?q=" + encodeURIComponent(q) }
   };
-  const ENGINE_ORDER = ["google", "duckduckgo", "youtube", "bing"];
+  const ENGINE_ORDER = ["google", "youtube", "duckduckgo", "github", "wikipedia", "bing"];
+
+  const QUICK_PROVIDERS = {
+    deepseek: { label: "DeepSeek", model: "deepseek-chat", endpoint: "https://api.deepseek.com/v1/chat/completions", keyHint: "API Key sk-... (platform.deepseek.com)", local: false },
+    claude: { label: "Claude", model: "claude-3-7-sonnet-latest", endpoint: "https://api.anthropic.com/v1/messages", keyHint: "API Key sk-ant-... (console.anthropic.com)", local: false },
+    openai: { label: "OpenAI", model: "gpt-4o-mini", endpoint: "https://api.openai.com/v1/chat/completions", keyHint: "API Key sk-... (platform.openai.com)", local: false },
+    gemini: { label: "Gemini", model: "gemini-2.5-flash", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", keyHint: "API Key AIza... (aistudio.google.com)", local: false },
+    openrouter: { label: "OpenRouter", model: "openrouter/auto", endpoint: "https://openrouter.ai/api/v1/chat/completions", keyHint: "API Key sk-or-... (openrouter.ai)", local: false },
+    groq: { label: "Groq", model: "llama-3.3-70b-versatile", endpoint: "https://api.groq.com/openai/v1/chat/completions", keyHint: "API Key gsk_... (console.groq.com)", local: false },
+    mistral: { label: "Mistral", model: "mistral-small-latest", endpoint: "https://api.mistral.ai/v1/chat/completions", keyHint: "API Key de Mistral...", local: false },
+    xai: { label: "Grok (xAI)", model: "grok-2-latest", endpoint: "https://api.x.ai/v1/chat/completions", keyHint: "API Key xai-...", local: false },
+    "millm-studio": { label: "MiLLM Studio", model: "millm-local", endpoint: "http://127.0.0.1:7860/v1/chat/completions", keyHint: "Local 127.0.0.1:7860 (no requiere API Key)", local: true },
+    ollama: { label: "Ollama", model: "qwen2.5-coder:7b", endpoint: "http://127.0.0.1:11434/v1/chat/completions", keyHint: "Local 127.0.0.1:11434 (no requiere API Key)", local: true },
+    custom: { label: "Custom", model: "gpt-4o-mini", endpoint: "https://api.openai.com/v1/chat/completions", keyHint: "API Key del servidor compatible...", local: false, customEp: true }
+  };
 
   const LOCAL_AI_PRESETS = {
     __local_millm__: { endpoint: "http://127.0.0.1:7860/v1/chat/completions", model: "millm-local" },
@@ -22,13 +38,74 @@
   };
 
   const VAULT_PRESETS = {
-    "millm-studio": { id: "millm-studio", provider: "millm-studio", endpoint: "http://127.0.0.1:7860/v1/chat/completions", model: "millm-local" },
-    ollama: { id: "ollama-local", provider: "ollama", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "qwen2.5-coder:7b" },
+    deepseek: { id: "deepseek-main", provider: "deepseek", endpoint: "https://api.deepseek.com/v1/chat/completions", model: "deepseek-chat" },
+    claude: { id: "claude-main", provider: "claude", endpoint: "https://api.anthropic.com/v1/messages", model: "claude-3-7-sonnet-latest" },
     openai: { id: "openai-main", provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini" },
     gemini: { id: "gemini-main", provider: "gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", model: "gemini-2.5-flash" },
-    deepseek: { id: "deepseek-main", provider: "deepseek", endpoint: "https://api.deepseek.com/v1/chat/completions", model: "deepseek-chat" },
-    openrouter: { id: "openrouter-main", provider: "openrouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto" }
+    openrouter: { id: "openrouter-main", provider: "openrouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto" },
+    groq: { id: "groq-main", provider: "groq", endpoint: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.3-70b-versatile" },
+    "millm-studio": { id: "millm-studio", provider: "millm-studio", endpoint: "http://127.0.0.1:7860/v1/chat/completions", model: "millm-local" },
+    ollama: { id: "ollama-local", provider: "ollama", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "qwen2.5-coder:7b" }
   };
+
+  const CANVAS_PRESETS = {
+    cyberpunk: {
+      brand_title: "MiLLM Cyber",
+      theme: {
+        name: "Cyberpunk Neón",
+        bg: "#090514",
+        bg_top: "#06030d",
+        bg_elev: "#120a24",
+        surface: "#1c1136",
+        ink: "#f5f0ff",
+        accent: "#c084fc",
+        accent2: "#22d3ee",
+        compact_bar: false
+      }
+    },
+    matrix: {
+      brand_title: "MiLLM Matrix",
+      theme: {
+        name: "Matrix Terminal",
+        bg: "#050b07",
+        bg_top: "#030704",
+        bg_elev: "#09140d",
+        surface: "#0f2216",
+        ink: "#e6ffee",
+        accent: "#34d399",
+        accent2: "#a3e635",
+        compact_bar: false
+      }
+    },
+    ocean: {
+      brand_title: "MiLLM Océano",
+      theme: {
+        name: "Océano Profundo",
+        bg: "#06101a",
+        bg_top: "#040b12",
+        bg_elev: "#0a1929",
+        surface: "#10253b",
+        ink: "#ecf6ff",
+        accent: "#38bdf8",
+        accent2: "#818cf8",
+        compact_bar: false
+      }
+    },
+    compact: {
+      theme: {
+        name: "Minimal Compacto",
+        compact_bar: true
+      }
+    }
+  };
+
+  const DEFAULT_SHORTCUTS = [
+    { label: "Google", url: "https://www.google.com", kind: "google" },
+    { label: "YouTube", url: "https://www.youtube.com", kind: "yt" },
+    { label: "GitHub", url: "https://github.com", kind: "gh" },
+    { label: "Wikipedia", url: "https://es.wikipedia.org", kind: "wiki" },
+    { label: "MiLLM Studio", url: "http://127.0.0.1:7860", kind: "millm" }
+  ];
 
   const SAMPLE_WAT_OK = `(module
   (import "millm" "log_i32" (func $log (param i32)))
@@ -55,11 +132,13 @@
     svg.setAttribute("viewBox", viewBox);
     svg.setAttribute("width", String(w));
     svg.setAttribute("height", String(h));
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", (attrs && attrs.sw) || "1.8");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("fill", (attrs && attrs.fill) || "none");
+    svg.setAttribute("stroke", (attrs && attrs.fill) ? "none" : "currentColor");
+    if (!(attrs && attrs.fill)) {
+      svg.setAttribute("stroke-width", (attrs && attrs.sw) || "1.8");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+    }
     svg.setAttribute("aria-hidden", "true");
     paths.forEach((d) => {
       const p = document.createElementNS(SVG_NS, "path");
@@ -113,23 +192,45 @@
     return svg;
   }
 
+  function makeTileIconSvg(kind) {
+    if (kind === "google") return makeSvg("0 0 20 20", 20, 20, ["M16.8 10.2h-6.6M15.4 6A6.8 6.8 0 1 0 16.8 10.2"], { sw: "2" });
+    if (kind === "yt") return makeSvg("0 0 20 20", 20, 20, ["M17.2 6.3a2 2 0 0 0-1.4-1.4C14.5 4.5 10 4.5 10 4.5s-4.5 0-5.8.4a2 2 0 0 0-1.4 1.4A21 21 0 0 0 2.5 10c0 1.3.1 2.6.3 3.7a2 2 0 0 0 1.4 1.4c1.3.4 5.8.4 5.8.4s4.5 0 5.8-.4a2 2 0 0 0 1.4-1.4c.2-1.1.3-2.4.3-3.7 0-1.3-.1-2.6-.3-3.7zM8.5 12.3V7.7L12.6 10l-4.1 2.3z"], { fill: "currentColor" });
+    if (kind === "gh") return makeSvg("0 0 20 20", 20, 20, ["M7.5 16.5v-2.4c0-.7.2-1.3.6-1.6-2-.2-4.1-1-4.1-4.4 0-1 .3-1.8.9-2.4-.1-.2-.4-1.1.1-2.4 0 0 .8-.2 2.5 1a8.6 8.6 0 0 1 4.6 0c1.7-1.2 2.5-1 2.5-1 .5 1.3.2 2.2.1 2.4.6.6.9 1.4.9 2.4 0 3.4-2.1 4.2-4.1 4.4.4.3.6 1 .6 1.8v2.2"], { sw: "1.8" });
+    if (kind === "wiki") return makeSvg("0 0 20 20", 20, 20, ["M3 5.5l2.8 9 2.6-7.2L11 14.5l2.8-9M13.8 5.5H17M3 5.5h3"], { sw: "1.8" });
+    if (kind === "millm") return makeSvg("0 0 20 20", 20, 20, ["M4 15.5V4.5l6 6.2 6-6.2v11"], { sw: "1.9" });
+    return makeSvg("0 0 20 20", 20, 20, ["M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM3.6 10h12.8M10 3.3c1.9 1.9 2.9 4.2 2.9 6.7S11.9 14.8 10 16.7c-1.9-1.9-2.9-4.2-2.9-6.7S8.1 5.2 10 3.3z"], { sw: "1.6" });
+  }
+
   const app = {
     tabs: [],
     activeTab: null,
     privateMode: false,
     safeMode: false,
-    sleepAfterSecs: 300,
+    sleepAfterSecs: 120,
     searchEngine: "google",
+    zoomPercent: 100,
     logs: [],
     modules: [],
     widgets: [],
     wasmModules: [],
     vault: { exists: false, unlocked: false, entries: [] },
+    quickAi: { active_provider: "deepseek", providers: [] },
+    perf: { gpu_mode: "eco", network_mode: "direct", builtin_shield: true, restart_needed: false },
     telemetry: null,
     history: [],
+    downloads: [],
+    bookmarks: [],
+    bookmarksBarManual: null,
+    findOpen: false,
+    aiOpen: false,
+    aiExpanded: false,
+    aiBusy: false,
+    chatHistory: [],
+    canvasState: {},
+    canvasUndoStack: [],
     settingsOpen: false,
     consoleOpen: false,
-    activeSettingsTab: "modules",
+    activeSettingsTab: "privacy",
     loading: false
   };
 
@@ -160,7 +261,7 @@
     el.classList.toggle("error", Boolean(isError));
     el.classList.remove("hidden");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 6000 : 3200);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 5500 : 3000);
   }
 
   function setLoading(on) {
@@ -173,23 +274,29 @@
     }
   }
 
+  function activeTab() {
+    return app.tabs.find((t) => t.id === app.activeTab) || null;
+  }
+
+  function isWebTab(tab) {
+    return Boolean(tab && tab.url && tab.url !== "millm://newtab" && !tab.sleeping);
+  }
+
   // --------------------------------------------------- layout Multi-WebView
 
   function syncLayout() {
     const topEl = $("chromeTop");
     const top = Math.ceil(topEl ? topEl.getBoundingClientRect().height : 84);
+    document.documentElement.style.setProperty("--chrome-top-h", top + "px");
+    const cur = activeTab();
+    const showingWeb = isWebTab(cur) && !app.settingsOpen && !app.consoleOpen && !app.aiExpanded;
+    document.body.classList.toggle("web-active", showingWeb);
     send({
       type: "set_layout",
       top,
       bottom: 0,
-      content_visible: !app.settingsOpen && !app.consoleOpen
+      content_visible: !app.settingsOpen && !app.consoleOpen && !app.aiExpanded
     });
-  }
-
-  // ------------------------------------------------------------------ render
-
-  function activeTab() {
-    return app.tabs.find((t) => t.id === app.activeTab) || null;
   }
 
   function fmtTime(ts) {
@@ -204,20 +311,18 @@
     el.classList.toggle("error", Boolean(isError));
   }
 
-  function setStatus(text, isError) {
-    if (text && isError) showToast(text, true);
-  }
+  // --------------------------------------------------- Buscadores y Accesos
 
   function renderSearchEngineUi() {
     const info = SEARCH_ENGINES[app.searchEngine] || SEARCH_ENGINES.google;
     const cycleBtn = $("btnEngineCycle");
     if (cycleBtn) {
       cycleBtn.textContent = info.short;
-      cycleBtn.title = "Buscador: " + info.label + " (clic para cambiar)";
+      cycleBtn.title = "Buscador: " + info.label + " (clic para alternar · !g !yt !ddg !gh !w)";
     }
     const omni = $("omnibox");
     if (omni) {
-      omni.placeholder = "Buscar en " + info.label + " o escribir una URL (Ctrl+L)";
+      omni.placeholder = "Buscar en " + info.label + " o escribir URL (Ctrl+L · !yt !gh !ddg)";
     }
     const hero = $("newTabSearchInput");
     if (hero) {
@@ -229,6 +334,213 @@
       b.classList.toggle("active", b.dataset.engine === app.searchEngine);
     });
   }
+
+  function renderShortcuts() {
+    const grid = $("shortcutGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    const extras = Array.isArray(app.canvasState.add_shortcuts) ? app.canvasState.add_shortcuts : [];
+    const merged = DEFAULT_SHORTCUTS.slice();
+    extras.forEach((sc) => {
+      if (sc && sc.url && sc.label && !merged.some((m) => m.url === sc.url)) {
+        merged.push({ label: sc.label, url: sc.url, kind: "custom" });
+      }
+    });
+    merged.slice(0, 10).forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "shortcut-tile";
+      btn.title = item.url;
+      const iconWrap = document.createElement("span");
+      iconWrap.className = "tile-icon tile-" + (item.kind || "custom");
+      iconWrap.appendChild(makeTileIconSvg(item.kind));
+      const lbl = document.createElement("span");
+      lbl.className = "tile-label";
+      lbl.textContent = item.label;
+      btn.appendChild(iconWrap);
+      btn.appendChild(lbl);
+      btn.addEventListener("click", () => submitNavigation(item.url));
+      grid.appendChild(btn);
+    });
+  }
+
+  function updateOmniboxSuggestions() {
+    const dl = $("omniSuggestions");
+    if (!dl) return;
+    dl.textContent = "";
+    const seen = new Set();
+    const pushUrl = (url, title) => {
+      if (!url || seen.has(url) || !url.startsWith("http")) return;
+      seen.add(url);
+      const opt = document.createElement("option");
+      opt.value = url;
+      if (title) opt.label = title;
+      dl.appendChild(opt);
+    };
+    app.bookmarks.forEach((b) => pushUrl(b.url, "★ " + (b.title || b.url)));
+    app.history.slice(0, 25).forEach((h) => pushUrl(h.url, h.title || h.url));
+  }
+
+  // --------------------------------------------------------- Marcadores UI
+
+  function isCurrentTabBookmarked() {
+    const cur = activeTab();
+    return Boolean(cur && cur.url && app.bookmarks.some((b) => b.url === cur.url));
+  }
+
+  function renderBookmarks() {
+    const star = $("btnBookmark");
+    if (star) {
+      const active = isCurrentTabBookmarked();
+      star.classList.toggle("bookmarked", active);
+      star.setAttribute("aria-pressed", active ? "true" : "false");
+      star.title = active ? "Quitar de marcadores (Ctrl+D)" : "Guardar en marcadores (Ctrl+D)";
+    }
+
+    const bar = $("bookmarksBar");
+    if (!bar) return;
+    const showBar = app.bookmarksBarManual !== null
+      ? app.bookmarksBarManual
+      : (typeof app.canvasState.bookmarks_bar === "boolean"
+        ? app.canvasState.bookmarks_bar
+        : app.bookmarks.length > 0);
+
+    bar.classList.toggle("hidden", !showBar || app.bookmarks.length === 0);
+    bar.textContent = "";
+    app.bookmarks.forEach((bm) => {
+      const chip = document.createElement("div");
+      chip.className = "bm-item";
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "bm-open";
+      open.textContent = bm.title || bm.url.replace(/^https?:\/\//, "");
+      open.title = bm.url;
+      open.addEventListener("click", () => submitNavigation(bm.url));
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "bm-remove";
+      rm.textContent = "×";
+      rm.title = "Quitar marcador";
+      rm.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        dispatch({ type: "remove_bookmark", url: bm.url });
+      });
+      chip.appendChild(open);
+      chip.appendChild(rm);
+      bar.appendChild(chip);
+    });
+    updateOmniboxSuggestions();
+    syncLayout();
+  }
+
+  // ------------------------------------------------ Lienzo Vivo (Temas/UI)
+
+  function hexToSoftRgba(hex, alpha) {
+    const h = String(hex || "").trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(h)) {
+      const r = parseInt(h.slice(1, 3), 16);
+      const g = parseInt(h.slice(3, 5), 16);
+      const b = parseInt(h.slice(5, 7), 16);
+      return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+    }
+    return null;
+  }
+
+  function renderCanvasDom() {
+    const st = app.canvasState || {};
+    const th = st.theme || {};
+    const root = document.documentElement;
+    const setOrClear = (cssVar, val) => {
+      if (val) root.style.setProperty(cssVar, val);
+      else root.style.removeProperty(cssVar);
+    };
+    setOrClear("--bg", th.bg);
+    setOrClear("--bg-top", th.bg_top);
+    setOrClear("--bg-elev", th.bg_elev);
+    setOrClear("--surface", th.surface);
+    setOrClear("--ink", th.ink);
+    setOrClear("--cyan", th.accent);
+    setOrClear("--cyan-soft", th.accent ? hexToSoftRgba(th.accent, 0.16) : null);
+    setOrClear("--orange", th.accent2);
+    setOrClear("--orange-soft", th.accent2 ? hexToSoftRgba(th.accent2, 0.16) : null);
+
+    document.body.classList.toggle("compact-chrome", Boolean(th.compact_bar));
+
+    const customStyle = $("canvasCustomStyle");
+    if (customStyle) customStyle.textContent = th.custom_css || "";
+
+    const brandEl = $("brandTitleText");
+    if (brandEl) brandEl.textContent = st.brand_title || "MiLLM Browser";
+
+    const undoBtn = $("btnCanvasUndo");
+    if (undoBtn) undoBtn.classList.toggle("hidden", app.canvasUndoStack.length === 0);
+
+    renderShortcuts();
+    renderBookmarks();
+    syncLayout();
+  }
+
+  function applyCanvasPatch(patch, opts) {
+    if (!patch || typeof patch !== "object") return;
+    const options = Object.assign({ persist: true, recordUndo: true }, opts || {});
+    if (options.recordUndo) {
+      app.canvasUndoStack.push(JSON.parse(JSON.stringify(app.canvasState || {})));
+      if (app.canvasUndoStack.length > 15) app.canvasUndoStack.shift();
+    }
+
+    if (patch.reset) {
+      app.canvasState = {};
+      renderCanvasDom();
+      if (options.persist) dispatch({ type: "canvas_reset" });
+      return;
+    }
+
+    const next = JSON.parse(JSON.stringify(app.canvasState || {}));
+    if (patch.brand_title) next.brand_title = patch.brand_title;
+    if (typeof patch.bookmarks_bar === "boolean") next.bookmarks_bar = patch.bookmarks_bar;
+    if (patch.theme && typeof patch.theme === "object") {
+      next.theme = Object.assign({}, next.theme || {});
+      Object.keys(patch.theme).forEach((k) => {
+        if (patch.theme[k] !== null && patch.theme[k] !== undefined) {
+          next.theme[k] = patch.theme[k];
+        }
+      });
+    }
+    if (Array.isArray(patch.add_shortcuts) && patch.add_shortcuts.length) {
+      const list = Array.isArray(next.add_shortcuts) ? next.add_shortcuts : [];
+      patch.add_shortcuts.forEach((sc) => {
+        if (sc && sc.url && sc.label && !list.some((x) => x.url === sc.url)) {
+          list.push({ label: sc.label, url: sc.url });
+        }
+      });
+      next.add_shortcuts = list.slice(0, 10);
+    }
+    app.canvasState = next;
+
+    if (patch.search_engine && SEARCH_ENGINES[patch.search_engine]) {
+      setSearchEngine(patch.search_engine);
+    }
+
+    renderCanvasDom();
+    if (options.persist) {
+      dispatch({ type: "canvas_save", canvas_json: JSON.stringify(app.canvasState) });
+    }
+  }
+
+  function undoCanvasChange() {
+    if (!app.canvasUndoStack.length) return;
+    app.canvasState = app.canvasUndoStack.pop() || {};
+    renderCanvasDom();
+    if (Object.keys(app.canvasState).length === 0) {
+      dispatch({ type: "canvas_reset" });
+    } else {
+      dispatch({ type: "canvas_save", canvas_json: JSON.stringify(app.canvasState) });
+    }
+    showToast("Cambio de lienzo deshecho", false);
+  }
+
+  // --------------------------------------------------- Pestañas y Omnibox
 
   function renderTabs() {
     const strip = $("tabStrip");
@@ -300,6 +612,12 @@
       omniIcon.appendChild(isHttps ? makeLockIcon() : makeSearchIcon());
     }
 
+    const zoomBtn = $("btnZoomReset");
+    if (zoomBtn) {
+      zoomBtn.textContent = app.zoomPercent + "%";
+      zoomBtn.classList.toggle("hidden", app.zoomPercent === 100);
+    }
+
     $("privatePill").classList.toggle("hidden", !app.privateMode);
     const privBtn = $("btnPrivate");
     privBtn.classList.toggle("active", app.privateMode);
@@ -312,7 +630,302 @@
     }
 
     renderSearchEngineUi();
+    renderBookmarks();
     renderTabs();
+  }
+
+  // ------------------------------------------------ Multi-IA & Chat Drawer
+
+  function activeQuickProviderEntry() {
+    const id = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+    const list = (app.quickAi && Array.isArray(app.quickAi.providers)) ? app.quickAi.providers : [];
+    return list.find((p) => p.provider === id) || null;
+  }
+
+  function renderQuickAi() {
+    const activeId = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+    const list = (app.quickAi && Array.isArray(app.quickAi.providers)) ? app.quickAi.providers : [];
+    const byId = Object.create(null);
+    list.forEach((p) => { byId[p.provider] = p; });
+
+    document.querySelectorAll(".ppill").forEach((btn) => {
+      const pid = btn.dataset.qprov;
+      const entry = byId[pid];
+      const meta = QUICK_PROVIDERS[pid];
+      btn.classList.toggle("active", pid === activeId);
+      btn.classList.toggle("has-key", Boolean((entry && entry.has_key) || (meta && meta.local)));
+    });
+
+    const meta = QUICK_PROVIDERS[activeId] || QUICK_PROVIDERS.deepseek;
+    const saved = byId[activeId];
+    const modelInput = $("quickModelInput");
+    const epInput = $("quickEndpointInput");
+    const keyInput = $("quickApiKeyInput");
+    const badge = $("quickKeyBadge");
+    const clearBtn = $("btnQuickClearKey");
+
+    if (modelInput && document.activeElement !== modelInput) {
+      modelInput.value = (saved && saved.model) || meta.model;
+    }
+    if (epInput) {
+      epInput.classList.toggle("hidden", !meta.customEp);
+      if (document.activeElement !== epInput) {
+        epInput.value = (saved && saved.endpoint) || meta.endpoint;
+      }
+    }
+    if (keyInput) {
+      keyInput.placeholder = (saved && saved.has_key)
+        ? "Key guardada (" + saved.key_hint + ") · pegá otra para reemplazar"
+        : meta.keyHint;
+      keyInput.disabled = Boolean(meta.local);
+    }
+    if (badge) {
+      if (meta.local) {
+        badge.className = "module-state state-trusted";
+        badge.textContent = "Local listo";
+      } else if (saved && saved.has_key) {
+        badge.className = "module-state state-trusted";
+        badge.textContent = "Key " + saved.key_hint;
+      } else {
+        badge.className = "module-state state-trial";
+        badge.textContent = "Falta API Key";
+      }
+    }
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", !(saved && saved.has_key));
+    }
+
+    syncAiModuleSelect();
+  }
+
+  function syncAiModuleSelect() {
+    const sel = $("aiProfileSelect");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.textContent = "";
+    const addOpt = (val, label) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = label;
+      sel.appendChild(o);
+    };
+    const list = (app.quickAi && Array.isArray(app.quickAi.providers)) ? app.quickAi.providers : [];
+    list.forEach((p) => {
+      const meta = QUICK_PROVIDERS[p.provider];
+      if (p.has_key) {
+        addOpt("quick:" + p.provider, "IA configurada · " + ((meta && meta.label) || p.provider) + " (" + p.model + ")");
+      }
+    });
+    if (app.vault.unlocked) {
+      app.vault.entries.forEach((e) => {
+        addOpt("vault:" + e.id, "Bóveda · " + e.id + " (" + e.provider + " · " + e.model + ")");
+      });
+    }
+    Object.keys(QUICK_PROVIDERS).forEach((pid) => {
+      if (!QUICK_PROVIDERS[pid].local && !list.some((p) => p.provider === pid && p.has_key)) {
+        addOpt("quick:" + pid, QUICK_PROVIDERS[pid].label + " (configurar key en IA · Lienzo)");
+      }
+    });
+    addOpt("__local_millm__", "Local: MiLLM Studio (127.0.0.1:7860)");
+    addOpt("__local_ollama__", "Local: Ollama (127.0.0.1:11434)");
+    addOpt("__local_llama__", "Local: llama.cpp (127.0.0.1:8080)");
+    if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  function setAiDrawer(open, expandOpt) {
+    app.aiOpen = Boolean(open);
+    if (!app.aiOpen) app.aiExpanded = false;
+    else if (typeof expandOpt === "boolean") app.aiExpanded = expandOpt;
+
+    const drawer = $("aiDrawer");
+    const btn = $("btnAiCanvas");
+    const expBtn = $("btnAiExpand");
+    if (drawer) {
+      drawer.classList.toggle("hidden", !app.aiOpen);
+      drawer.classList.toggle("expanded", app.aiOpen && app.aiExpanded);
+    }
+    if (btn) {
+      btn.classList.toggle("active", app.aiOpen);
+      btn.setAttribute("aria-expanded", app.aiOpen ? "true" : "false");
+    }
+    if (expBtn) expBtn.textContent = app.aiExpanded ? "Compactar" : "Ampliar";
+
+    if (app.aiOpen) {
+      app.settingsOpen = false;
+      app.consoleOpen = false;
+      $("settingsPanel").classList.add("hidden");
+      $("consolePanel").classList.add("hidden");
+      dispatch({ type: "quick_ai_get" });
+      renderChatMessages();
+      setTimeout(() => {
+        const entry = activeQuickProviderEntry();
+        const activeId = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+        const meta = QUICK_PROVIDERS[activeId] || QUICK_PROVIDERS.deepseek;
+        if (!meta.local && !(entry && entry.has_key)) {
+          const ki = $("quickApiKeyInput");
+          if (ki) ki.focus();
+        } else {
+          const ci = $("aiChatInput");
+          if (ci) ci.focus();
+        }
+      }, 30);
+    }
+    syncLayout();
+  }
+
+  function renderChatMessages() {
+    const box = $("aiChatMessages");
+    if (!box) return;
+    box.textContent = "";
+    if (!app.chatHistory.length && !app.aiBusy) {
+      const welcome = document.createElement("div");
+      welcome.className = "chat-bubble assistant";
+      welcome.textContent =
+        "Elegí tu proveedor a la izquierda (DeepSeek, Claude, OpenAI, Gemini, OpenRouter o MiLLM Local), pegá su API Key una sola vez y pedime personalizar el diseño del navegador, analizar la página abierta o crear módulos web.";
+      box.appendChild(welcome);
+      return;
+    }
+
+    app.chatHistory.forEach((item) => {
+      const bubble = document.createElement("div");
+      bubble.className = "chat-bubble " + (item.role === "user" ? "user" : "assistant") + (item.isError ? " error" : "");
+      bubble.textContent = item.content || "";
+
+      if (item.canvasPatch) {
+        const extra = document.createElement("div");
+        extra.className = "chat-extra-box";
+        const info = document.createElement("span");
+        info.className = "muted";
+        info.textContent = item.canvasApplied ? "Lienzo actualizado en vivo" : "Personalización de Lienzo lista";
+        extra.appendChild(info);
+
+        if (item.canvasApplied) {
+          const undo = document.createElement("button");
+          undo.type = "button";
+          undo.className = "btn-mini";
+          undo.textContent = "Deshacer";
+          undo.addEventListener("click", () => undoCanvasChange());
+          extra.appendChild(undo);
+        } else {
+          const applyBtn = document.createElement("button");
+          applyBtn.type = "button";
+          applyBtn.className = "btn-mini primary-mini";
+          applyBtn.textContent = "Aplicar al Lienzo";
+          applyBtn.addEventListener("click", () => {
+            applyCanvasPatch(item.canvasPatch, { persist: true, recordUndo: true });
+            item.canvasApplied = true;
+            renderChatMessages();
+          });
+          extra.appendChild(applyBtn);
+        }
+        bubble.appendChild(extra);
+      }
+
+      if (item.moduleJson) {
+        const extra = document.createElement("div");
+        extra.className = "chat-extra-box";
+        const title = document.createElement("strong");
+        title.textContent = "Módulo: " + (item.moduleName || "Extensión MiLLM");
+        const actBtn = document.createElement("button");
+        actBtn.type = "button";
+        actBtn.className = "btn-mini primary-mini";
+        actBtn.textContent = "Instalar y Activar ahora";
+        actBtn.addEventListener("click", () => {
+          dispatch({ type: "install_and_activate_module", manifest_json: item.moduleJson });
+          showToast("Módulo instalado y activado", false);
+        });
+        const trialBtn = document.createElement("button");
+        trialBtn.type = "button";
+        trialBtn.className = "btn-mini";
+        trialBtn.textContent = "Guardar en Trial";
+        trialBtn.addEventListener("click", () => {
+          dispatch({ type: "install_module", manifest_json: item.moduleJson });
+          showToast("Módulo guardado en cuarentena Trial", false);
+        });
+        extra.appendChild(title);
+        extra.appendChild(actBtn);
+        extra.appendChild(trialBtn);
+        bubble.appendChild(extra);
+      }
+      box.appendChild(bubble);
+    });
+
+    if (app.aiBusy) {
+      const pending = document.createElement("div");
+      pending.className = "chat-bubble assistant muted";
+      const pid = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+      const label = (QUICK_PROVIDERS[pid] && QUICK_PROVIDERS[pid].label) || pid;
+      pending.textContent = "Consultando a " + label + "...";
+      box.appendChild(pending);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function sendChatPrompt(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text || app.aiBusy) return;
+    const activeId = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+    const meta = QUICK_PROVIDERS[activeId] || QUICK_PROVIDERS.deepseek;
+    const saved = activeQuickProviderEntry();
+
+    // Si el usuario pegó la API Key en el campo pero olvidó tocar "Guardar", guardarla automáticamente.
+    const pendingKey = $("quickApiKeyInput") ? $("quickApiKeyInput").value.trim() : "";
+    if (pendingKey) {
+      saveQuickProviderConfig();
+    } else if (!meta.local && !(saved && saved.has_key) && HAS_IPC) {
+      showToast("Pegá primero la API Key de " + meta.label + " a la izquierda (o elegí MiLLM Local).", true);
+      const ki = $("quickApiKeyInput");
+      if (ki) ki.focus();
+      return;
+    }
+
+    app.chatHistory.push({ role: "user", content: text });
+    app.aiBusy = true;
+    renderChatMessages();
+
+    if (!HAS_IPC) {
+      app.aiBusy = false;
+      app.chatHistory.push({
+        role: "assistant",
+        content: "Modo vista previa local: aplicando tema Cyberpunk de demostración.",
+        canvasPatch: CANVAS_PRESETS.cyberpunk,
+        canvasApplied: true
+      });
+      applyCanvasPatch(CANVAS_PRESETS.cyberpunk, { persist: false, recordUndo: true });
+      renderChatMessages();
+      return;
+    }
+
+    const turns = app.chatHistory
+      .filter((m) => !m.isError && (m.role === "user" || m.role === "assistant"))
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    dispatch({
+      type: "ai_chat_send",
+      provider: activeId,
+      history: turns,
+      include_page: Boolean($("chkAiReadPage") && $("chkAiReadPage").checked)
+    });
+  }
+
+  function saveQuickProviderConfig() {
+    const activeId = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+    const meta = QUICK_PROVIDERS[activeId] || QUICK_PROVIDERS.deepseek;
+    const model = ($("quickModelInput").value || "").trim() || meta.model;
+    const endpoint = meta.customEp
+      ? (($("quickEndpointInput").value || "").trim() || meta.endpoint)
+      : meta.endpoint;
+    const keyVal = ($("quickApiKeyInput").value || "").trim();
+    $("quickApiKeyInput").value = "";
+    dispatch({
+      type: "quick_ai_save",
+      provider: activeId,
+      endpoint,
+      model,
+      api_key: keyVal || null
+    });
+    showToast("Proveedor " + meta.label + " guardado", false);
   }
 
   // ----------------------------------------------------------------- consola
@@ -356,7 +969,9 @@
     $("consolePanel").classList.toggle("hidden", !app.consoleOpen);
     if (app.consoleOpen) {
       app.settingsOpen = false;
+      app.aiExpanded = false;
       $("settingsPanel").classList.add("hidden");
+      $("aiDrawer").classList.remove("expanded");
       renderLogs();
     }
     syncLayout();
@@ -372,7 +987,7 @@
       btn.type = "button";
       btn.className = "widget-btn";
       btn.title = (w.module_id || "módulo") + " · " + (w.label || "Botón");
-      btn.textContent = (w.icon ? w.icon + " " : "") + (w.label || "Botón");
+      btn.textContent = w.label || "Botón";
       btn.addEventListener("click", () => runWidgetAction(w.action || {}));
       box.appendChild(btn);
     });
@@ -395,8 +1010,6 @@
       setConsole(true);
     }
   }
-
-  // --------------------------------------------------------------- clipboard
 
   function copyToClipboard(text) {
     let ok = false;
@@ -434,11 +1047,13 @@
     if (tabName === "modules") {
       dispatch({ type: "list_modules" });
       dispatch({ type: "vault_status" });
+      dispatch({ type: "quick_ai_get" });
     } else if (tabName === "wasm") {
       dispatch({ type: "wasm_list" });
     } else if (tabName === "vault") {
       dispatch({ type: "vault_status" });
     } else if (tabName === "privacy") {
+      dispatch({ type: "get_perf_settings" });
       dispatch({ type: "telemetry_get" });
       dispatch({ type: "get_history" });
     }
@@ -449,10 +1064,30 @@
     $("settingsPanel").classList.toggle("hidden", !app.settingsOpen);
     if (app.settingsOpen) {
       app.consoleOpen = false;
+      app.aiExpanded = false;
       $("consolePanel").classList.add("hidden");
+      $("aiDrawer").classList.remove("expanded");
       switchSettingsTab(targetTab || app.activeSettingsTab);
     }
     syncLayout();
+  }
+
+  function renderPerfSettings() {
+    const p = app.perf;
+    if (!p) return;
+    if ($("gpuModeSelect")) $("gpuModeSelect").value = p.gpu_mode || "eco";
+    if ($("networkModeSelect")) $("networkModeSelect").value = p.network_mode || "direct";
+    if ($("chkBuiltinShield")) $("chkBuiltinShield").checked = Boolean(p.builtin_shield);
+    if ($("perfRestartBadge")) $("perfRestartBadge").classList.toggle("hidden", !p.restart_needed);
+  }
+
+  function savePerfSettings() {
+    dispatch({
+      type: "set_perf_settings",
+      gpu_mode: $("gpuModeSelect").value || "eco",
+      network_mode: $("networkModeSelect").value || "direct",
+      builtin_shield: Boolean($("chkBuiltinShield").checked)
+    });
   }
 
   function moduleCard(m) {
@@ -545,25 +1180,7 @@
       ? "Desbloqueada (" + app.vault.entries.length + ")"
       : (app.vault.exists ? "Bloqueada" : "Sin crear");
     $("vaultEditor").classList.toggle("hidden", !app.vault.unlocked);
-
-    const sel = $("aiProfileSelect");
-    const prev = sel.value;
-    sel.textContent = "";
-    const addOpt = (val, label) => {
-      const o = document.createElement("option");
-      o.value = val;
-      o.textContent = label;
-      sel.appendChild(o);
-    };
-    if (app.vault.unlocked) {
-      app.vault.entries.forEach((e) => {
-        addOpt("vault:" + e.id, "Bóveda · " + e.id + " (" + e.provider + " · " + e.model + ")");
-      });
-    }
-    addOpt("__local_millm__", "Local: MiLLM Studio (127.0.0.1:7860)");
-    addOpt("__local_ollama__", "Local: Ollama (127.0.0.1:11434)");
-    addOpt("__local_llama__", "Local: llama.cpp (127.0.0.1:8080)");
-    if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+    syncAiModuleSelect();
 
     const list = $("vaultList");
     list.textContent = "";
@@ -601,7 +1218,7 @@
       const useBtn = document.createElement("button");
       useBtn.type = "button";
       useBtn.className = "btn-mini primary-mini";
-      useBtn.textContent = "Usar en IA";
+      useBtn.textContent = "Usar en Módulos";
       useBtn.addEventListener("click", () => {
         $("aiProfileSelect").value = "vault:" + e.id;
         switchSettingsTab("modules");
@@ -706,6 +1323,8 @@
 
   function renderHistory() {
     const box = $("historyList");
+    box.classList.remove("hidden");
+    if ($("downloadsList")) $("downloadsList").classList.add("hidden");
     box.textContent = "";
     if (!app.history.length) {
       const p = document.createElement("p");
@@ -733,6 +1352,49 @@
       row.appendChild(ts);
       box.appendChild(row);
     });
+    updateOmniboxSuggestions();
+  }
+
+  function renderDownloads() {
+    const box = $("downloadsList");
+    if (!box) return;
+    $("historyList").classList.add("hidden");
+    box.classList.remove("hidden");
+    box.textContent = "";
+    if (!app.downloads.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "Sin descargas registradas.";
+      box.appendChild(p);
+      return;
+    }
+    app.downloads.forEach((d) => {
+      const row = document.createElement("div");
+      row.className = "history-row";
+      const lbl = document.createElement("span");
+      lbl.className = "history-url";
+      lbl.textContent = (d.file_path ? d.file_path + " · " : "") + d.url;
+      const st = document.createElement("span");
+      st.className = "muted small";
+      st.textContent = d.state;
+      row.appendChild(lbl);
+      row.appendChild(st);
+      box.appendChild(row);
+    });
+  }
+
+  function setFindBar(open) {
+    app.findOpen = Boolean(open);
+    const bar = $("findBar");
+    if (!bar) return;
+    bar.classList.toggle("hidden", !app.findOpen);
+    if (app.findOpen) {
+      setTimeout(() => {
+        const inp = $("findInput");
+        if (inp) { inp.focus(); inp.select(); }
+      }, 20);
+    }
+    syncLayout();
   }
 
   // ----------------------------------------------------- eventos del núcleo
@@ -777,15 +1439,80 @@
         if (countEl) countEl.textContent = String(ev.rules || 0);
         const btn = $("btnShield");
         if (btn) {
-          btn.title = ev.address === "desactivado"
-            ? "Proxy local desactivado"
-            : "Proxy local " + ev.address + " · reglas activas: " + ev.rules;
+          if (ev.address === "nativo-quic") {
+            btn.title = "Escudo Nativo QUIC activo · " + ev.rules + " reglas";
+          } else if (ev.address === "desactivado") {
+            btn.title = "Escudo desactivado";
+          } else {
+            btn.title = "Proxy TCP activo · " + ev.rules + " reglas";
+          }
         }
         break;
       }
       case "history_list":
         app.history = Array.isArray(ev.items) ? ev.items : [];
         renderHistory();
+        break;
+      case "downloads_list":
+        app.downloads = Array.isArray(ev.items) ? ev.items : [];
+        renderDownloads();
+        break;
+      case "bookmarks_list":
+        app.bookmarks = Array.isArray(ev.items) ? ev.items : [];
+        renderBookmarks();
+        break;
+      case "perf_settings":
+        app.perf = ev.settings || app.perf;
+        renderPerfSettings();
+        break;
+      case "zoom_changed":
+        app.zoomPercent = Number(ev.percent) || 100;
+        renderChrome();
+        break;
+      case "quick_ai_status":
+        app.quickAi = ev.status || app.quickAi;
+        renderQuickAi();
+        break;
+      case "ai_chat_response": {
+        app.aiBusy = false;
+        if (!ev.ok) {
+          app.chatHistory.push({
+            role: "assistant",
+            content: "Error: " + String(ev.error || "No se pudo completar la consulta."),
+            isError: true
+          });
+          renderChatMessages();
+          break;
+        }
+        const res = ev.result || {};
+        const autoApply = Boolean($("chkAiAutoCanvas") && $("chkAiAutoCanvas").checked);
+        let applied = false;
+        if (res.canvas_patch && autoApply) {
+          applyCanvasPatch(res.canvas_patch, { persist: true, recordUndo: true });
+          applied = true;
+        }
+        app.chatHistory.push({
+          role: "assistant",
+          content: res.reply || "Listo.",
+          canvasPatch: res.canvas_patch || null,
+          canvasApplied: applied,
+          moduleJson: res.module_manifest_json || null,
+          moduleName: res.module_name || null
+        });
+        renderChatMessages();
+        break;
+      }
+      case "canvas_state":
+        if (ev.canvas_json) {
+          try {
+            app.canvasState = JSON.parse(ev.canvas_json) || {};
+          } catch (_) {
+            app.canvasState = {};
+          }
+        } else {
+          app.canvasState = {};
+        }
+        renderCanvasDom();
         break;
       case "modules_snapshot":
         app.modules = Array.isArray(ev.modules) ? ev.modules : [];
@@ -797,6 +1524,7 @@
         break;
       case "module_error":
         setMsg("moduleMsg", String(ev.message || "Error en módulos."), true);
+        showToast(String(ev.message || "Error en módulos."), true);
         break;
       case "prompt_guide":
         copyToClipboard(String(ev.text || ""));
@@ -847,8 +1575,9 @@
         break;
       case "error":
         setLoading(false);
+        app.aiBusy = false;
         pushLog({ ts_unix: nowSec(), level: "error", message: ev.message });
-        showToast("Error: " + ev.message, true);
+        showToast(String(ev.message || "Error"), true);
         break;
       default:
         break;
@@ -905,6 +1634,7 @@
     if (!val) return;
     setSettings(false);
     setConsole(false);
+    if (app.aiExpanded) setAiDrawer(true, false);
     setLoading(val !== "millm://newtab");
     dispatch({ type: "navigate", url: val });
   }
@@ -944,6 +1674,94 @@
     setSearchEngine($("searchEngineSelect").value);
   });
 
+  $("btnBookmark").addEventListener("click", () => {
+    const cur = activeTab();
+    if (!cur || !cur.url || !cur.url.startsWith("http")) {
+      showToast("Abrí primero una página web para guardarla en marcadores.", false);
+      return;
+    }
+    dispatch({ type: "toggle_bookmark", url: cur.url, title: cur.title || cur.url });
+  });
+
+  $("btnZoomReset").addEventListener("click", () => dispatch({ type: "zoom_tab", direction: "reset" }));
+  $("btnFindToggle").addEventListener("click", () => setFindBar(!app.findOpen));
+  $("btnFindClose").addEventListener("click", () => setFindBar(false));
+  $("btnFindNext").addEventListener("click", () => {
+    dispatch({ type: "find_in_page", query: $("findInput").value, backwards: false });
+  });
+  $("btnFindPrev").addEventListener("click", () => {
+    dispatch({ type: "find_in_page", query: $("findInput").value, backwards: true });
+  });
+  $("findInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      dispatch({ type: "find_in_page", query: $("findInput").value, backwards: ev.shiftKey });
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      setFindBar(false);
+    }
+  });
+
+  // ---- Multi-IA & Lienzo Vivo ----
+  $("btnAiCanvas").addEventListener("click", () => setAiDrawer(!app.aiOpen));
+  $("btnStageOpenAi").addEventListener("click", () => setAiDrawer(true, false));
+  $("btnStageReopenTab").addEventListener("click", () => dispatch({ type: "reopen_closed_tab" }));
+  $("btnAiClose").addEventListener("click", () => setAiDrawer(false));
+  $("btnAiExpand").addEventListener("click", () => setAiDrawer(true, !app.aiExpanded));
+  $("btnAiClearChat").addEventListener("click", () => {
+    app.chatHistory = [];
+    renderChatMessages();
+  });
+
+  document.querySelectorAll(".ppill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.dataset.qprov;
+      app.quickAi.active_provider = pid;
+      renderQuickAi();
+      dispatch({ type: "quick_ai_set_active", provider: pid });
+    });
+  });
+
+  $("btnQuickSaveKey").addEventListener("click", () => saveQuickProviderConfig());
+  $("quickApiKeyInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveQuickProviderConfig();
+    }
+  });
+  $("btnQuickClearKey").addEventListener("click", () => {
+    const pid = (app.quickAi && app.quickAi.active_provider) || "deepseek";
+    dispatch({ type: "quick_ai_clear_key", provider: pid });
+  });
+
+  document.querySelectorAll("[data-canvas-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = CANVAS_PRESETS[btn.dataset.canvasPreset];
+      if (preset) {
+        applyCanvasPatch(preset, { persist: true, recordUndo: true });
+        showToast("Tema aplicado al Lienzo", false);
+      }
+    });
+  });
+  $("btnCanvasUndo").addEventListener("click", () => undoCanvasChange());
+  $("btnCanvasReset").addEventListener("click", () => {
+    applyCanvasPatch({ reset: true }, { persist: true, recordUndo: true });
+    showToast("Lienzo restaurado al diseño original", false);
+  });
+
+  document.querySelectorAll("[data-ai-chip]").forEach((btn) => {
+    btn.addEventListener("click", () => sendChatPrompt(btn.dataset.aiChip));
+  });
+
+  $("aiChatForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const inp = $("aiChatInput");
+    const text = inp.value.trim();
+    if (!text) return;
+    inp.value = "";
+    sendChatPrompt(text);
+  });
+
   $("btnBack").addEventListener("click", () => dispatch({ type: "back" }));
   $("btnForward").addEventListener("click", () => dispatch({ type: "forward" }));
   $("btnReload").addEventListener("click", () => {
@@ -970,15 +1788,17 @@
   $("btnCloseSettings").addEventListener("click", () => setSettings(false));
   $("btnCloseToast").addEventListener("click", () => $("toastBanner").classList.add("hidden"));
 
-  document.querySelectorAll("[data-quick-url]").forEach((btn) => {
-    btn.addEventListener("click", () => submitNavigation(btn.dataset.quickUrl));
-  });
   document.querySelectorAll("[data-open-settings]").forEach((btn) => {
     btn.addEventListener("click", () => setSettings(true, btn.dataset.openSettings));
   });
   document.querySelectorAll(".stab").forEach((btn) => {
     btn.addEventListener("click", () => switchSettingsTab(btn.dataset.stab));
   });
+
+  // ---- Rendimiento GPU / Red ----
+  $("gpuModeSelect").addEventListener("change", savePerfSettings);
+  $("networkModeSelect").addEventListener("change", savePerfSettings);
+  $("chkBuiltinShield").addEventListener("change", savePerfSettings);
 
   // ---- Módulos e IA ----
   $("btnPromptGuide").addEventListener("click", () => {
@@ -996,6 +1816,8 @@
     setMsg("aiMsg", "Consultando IA...", false);
     if (sel.startsWith("vault:")) {
       dispatch({ type: "ai_generate_module", profile_id: sel.slice(6), prompt });
+    } else if (sel.startsWith("quick:")) {
+      dispatch({ type: "ai_generate_module", quick_provider: sel.slice(6), prompt });
     } else {
       const local = LOCAL_AI_PRESETS[sel] || LOCAL_AI_PRESETS.__local_millm__;
       const model = $("aiLocalModel").value.trim() || local.model;
@@ -1089,9 +1911,10 @@
 
   // ---- Privacidad y Feedback ----
   $("sleepTimeoutSelect").addEventListener("change", () => {
-    dispatch({ type: "set_sleep_timeout", seconds: Number($("sleepTimeoutSelect").value) || 300 });
+    dispatch({ type: "set_sleep_timeout", seconds: Number($("sleepTimeoutSelect").value) || 120 });
   });
   $("btnRefreshHistory").addEventListener("click", () => dispatch({ type: "get_history" }));
+  $("btnRefreshDownloads").addEventListener("click", () => dispatch({ type: "list_downloads" }));
   $("btnClearHistory").addEventListener("click", () => {
     if (window.confirm("¿Borrar todo el historial local?")) dispatch({ type: "clear_history" });
   });
@@ -1112,13 +1935,43 @@
 
   // ---- Atajos de teclado ----
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "F5") {
+      ev.preventDefault();
+      setLoading(true);
+      dispatch({ type: "reload" });
+      return;
+    }
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.key === "ArrowLeft") { ev.preventDefault(); dispatch({ type: "back" }); return; }
+      if (ev.key === "ArrowRight") { ev.preventDefault(); dispatch({ type: "forward" }); return; }
+    }
     if (ev.key === "Escape") {
+      if (app.findOpen) { setFindBar(false); return; }
+      if (app.aiExpanded) { setAiDrawer(true, false); return; }
       if (app.settingsOpen) { setSettings(false); return; }
       if (app.consoleOpen) { setConsole(false); return; }
     }
     const ctrl = ev.ctrlKey || ev.metaKey;
     if (!ctrl) return;
     const key = ev.key.toLowerCase();
+
+    if (ev.shiftKey && key === "t") {
+      ev.preventDefault();
+      dispatch({ type: "reopen_closed_tab" });
+      return;
+    }
+    if (ev.shiftKey && key === "a") {
+      ev.preventDefault();
+      setAiDrawer(!app.aiOpen);
+      return;
+    }
+    if (ev.shiftKey && key === "b") {
+      ev.preventDefault();
+      app.bookmarksBarManual = app.bookmarksBarManual === null ? false : !app.bookmarksBarManual;
+      renderBookmarks();
+      return;
+    }
+
     if (key === "l" || key === "k") {
       ev.preventDefault();
       setSettings(false);
@@ -1137,6 +1990,21 @@
       ev.preventDefault();
       setLoading(true);
       dispatch({ type: "reload" });
+    } else if (key === "d") {
+      ev.preventDefault();
+      $("btnBookmark").click();
+    } else if (key === "f") {
+      ev.preventDefault();
+      setFindBar(true);
+    } else if (key === "=" || key === "+") {
+      ev.preventDefault();
+      dispatch({ type: "zoom_tab", direction: "in" });
+    } else if (key === "-") {
+      ev.preventDefault();
+      dispatch({ type: "zoom_tab", direction: "out" });
+    } else if (key === "0") {
+      ev.preventDefault();
+      dispatch({ type: "zoom_tab", direction: "reset" });
     } else if (key === "`") {
       ev.preventDefault();
       setConsole(!app.consoleOpen);
@@ -1156,13 +2024,19 @@
     newTab(url) { dispatch({ type: "new_tab", url: url ? String(url) : null }); }
   };
 
+  renderShortcuts();
   renderSearchEngineUi();
   renderWidgets();
   renderModules();
   renderVault();
+  renderQuickAi();
   renderWasm();
   dispatch({ type: "get_state" });
   dispatch({ type: "get_proxy_info" });
+  dispatch({ type: "get_perf_settings" });
+  dispatch({ type: "list_bookmarks" });
+  dispatch({ type: "quick_ai_get" });
+  dispatch({ type: "canvas_get" });
   dispatch({ type: "list_modules" });
   syncLayout();
 })();

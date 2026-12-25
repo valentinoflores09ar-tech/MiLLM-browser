@@ -3,8 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Minutos por defecto antes de dormir una pestaña inactiva (5 min).
-pub const DEFAULT_SLEEP_AFTER_SECS: u64 = 300;
+/// Segundos por defecto antes de dormir una pestaña inactiva (2 min: perfil Eco 4 GB RAM).
+pub const DEFAULT_SLEEP_AFTER_SECS: u64 = 120;
+const MAX_CLOSED_TABS: usize = 15;
 
 pub const NEW_TAB_URL: &str = "millm://newtab";
 pub const DEFAULT_SEARCH_ENGINE: &str = "google";
@@ -14,6 +15,8 @@ pub fn normalize_search_engine(raw: &str) -> &'static str {
         "duckduckgo" | "ddg" => "duckduckgo",
         "bing" => "bing",
         "youtube" | "yt" => "youtube",
+        "github" | "gh" => "github",
+        "wikipedia" | "wiki" => "wikipedia",
         _ => "google",
     }
 }
@@ -53,12 +56,13 @@ impl From<&Tab> for TabView {
 #[derive(Debug, Clone)]
 pub struct AppState {
     tabs: Vec<Tab>,
+    closed_tabs: Vec<(String, String)>,
     active_tab: Option<String>,
     private_mode: bool,
     next_tab_number: u64,
     /// Segundos de inactividad tras los cuales una pestaña no activa se duerme.
     pub sleep_after_secs: u64,
-    /// Motor de búsqueda predeterminado (`google`, `duckduckgo`, `bing`, `youtube`).
+    /// Motor de búsqueda predeterminado (`google`, `duckduckgo`, `bing`, `youtube`, `github`, `wikipedia`).
     pub search_engine: String,
 }
 
@@ -72,6 +76,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             tabs: Vec::new(),
+            closed_tabs: Vec::new(),
             active_tab: None,
             private_mode: false,
             next_tab_number: 0,
@@ -149,7 +154,13 @@ impl AppState {
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
             return false;
         };
-        self.tabs.remove(pos);
+        let removed = self.tabs.remove(pos);
+        if !removed.private && removed.url != NEW_TAB_URL && !removed.url.trim().is_empty() {
+            if self.closed_tabs.len() >= MAX_CLOSED_TABS {
+                self.closed_tabs.remove(0);
+            }
+            self.closed_tabs.push((removed.url, removed.title));
+        }
         if self.active_tab.as_deref() == Some(id) {
             if self.tabs.is_empty() {
                 let tab = self.new_tab(NEW_TAB_URL, now);
@@ -163,6 +174,20 @@ impl AppState {
             }
         }
         true
+    }
+
+    /// Reabre la última pestaña cerrada no privada (`Ctrl+Shift+T`).
+    pub fn reopen_last_closed(&mut self, now: u64) -> Option<Tab> {
+        let (url, title) = self.closed_tabs.pop()?;
+        let saved_priv = self.private_mode;
+        self.private_mode = false;
+        let mut tab = self.new_tab(url, now);
+        self.private_mode = saved_priv;
+        if !title.trim().is_empty() {
+            self.set_title(&tab.id, &title);
+            tab.title = title;
+        }
+        Some(tab)
     }
 
     /// Activa una pestaña existente y la despierta si estaba dormida.
@@ -315,5 +340,24 @@ mod tests {
         assert!(t.private);
         assert!(st.is_tab_private(&t.id));
         assert!(!st.toggle_private());
+    }
+
+    #[test]
+    fn reabrir_pestana_cerrada_ignora_privadas_y_newtab() {
+        let mut st = AppState::new();
+        let t1 = st.new_tab("https://github.com", 10);
+        st.set_title(&t1.id, "GitHub");
+        st.new_tab(NEW_TAB_URL, 11);
+        st.toggle_private();
+        let tp = st.new_tab("https://secret.example", 12);
+        st.toggle_private();
+
+        assert!(st.close_tab(&tp.id, 13));
+        assert!(st.close_tab(&t1.id, 14));
+        let reopened = st.reopen_last_closed(15).expect("reopen");
+        assert_eq!(reopened.url, "https://github.com");
+        assert_eq!(reopened.title, "GitHub");
+        assert!(!reopened.private);
+        assert!(st.reopen_last_closed(16).is_none());
     }
 }

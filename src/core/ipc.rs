@@ -6,13 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ai_client::{AiChatResult, AiChatTurn};
 use crate::core::app_state::{AppState, TabView, NEW_TAB_URL};
 use crate::core::console::{Console, LogEntry};
 use crate::modules::manager::{ModuleView, WidgetView};
 use crate::sandbox::{SandboxRunReport, WasmModuleView};
 use crate::storage::backup::BackupSummary;
 use crate::telemetry::{FeedbackLink, TelemetryStatus};
-use crate::vault::VaultStatusView;
+use crate::vault::{QuickAiStatusView, VaultStatusView};
 
 /// Mensajes que la interfaz del Chrome envía al núcleo.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -57,16 +58,44 @@ pub enum UiMessage {
     SetSearchEngine {
         engine: String,
     },
+    ReopenClosedTab,
+    ZoomTab {
+        direction: String,
+    },
+    FindInPage {
+        query: String,
+        #[serde(default)]
+        backwards: bool,
+    },
     Log {
         message: String,
     },
-    // --- Historial y descargas (SQLite) ---
+    // --- Historial, marcadores y descargas (SQLite) ---
     GetHistory,
     ClearHistory,
     ListDownloads,
+    ListBookmarks,
+    ToggleBookmark {
+        url: String,
+        #[serde(default)]
+        title: String,
+    },
+    RemoveBookmark {
+        url: String,
+    },
+    // --- Rendimiento GPU / Red QUIC / Escudo ---
+    GetPerfSettings,
+    SetPerfSettings {
+        gpu_mode: String,
+        network_mode: String,
+        builtin_shield: bool,
+    },
     // --- Módulos (Fase 3) ---
     ListModules,
     InstallModule {
+        manifest_json: String,
+    },
+    InstallAndActivateModule {
         manifest_json: String,
     },
     SetModuleEnabled {
@@ -100,16 +129,48 @@ pub enum UiMessage {
     VaultDeleteProfile {
         id: String,
     },
-    // --- Generador de módulos con IA (Fase 4) ---
+    // --- Generador de módulos con IA + Copiloto Multi-IA & Lienzo Vivo ---
     AiGenerateModule {
         #[serde(default)]
         profile_id: Option<String>,
+        #[serde(default)]
+        quick_provider: Option<String>,
         #[serde(default)]
         endpoint: Option<String>,
         #[serde(default)]
         model: Option<String>,
         prompt: String,
     },
+    QuickAiGet,
+    QuickAiSave {
+        provider: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    QuickAiSetActive {
+        provider: String,
+    },
+    QuickAiClearKey {
+        provider: String,
+    },
+    AiChatSend {
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        profile_id: Option<String>,
+        history: Vec<AiChatTurn>,
+        #[serde(default)]
+        include_page: bool,
+    },
+    CanvasGet,
+    CanvasSave {
+        canvas_json: String,
+    },
+    CanvasReset,
     // --- Backup cifrado del perfil (Fase 4) ---
     BackupExport {
         path: String,
@@ -183,6 +244,21 @@ pub struct DownloadItemView {
     pub state: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BookmarkItemView {
+    pub url: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PerfSettingsView {
+    pub gpu_mode: String,
+    pub network_mode: String,
+    pub builtin_shield: bool,
+    pub restart_needed: bool,
+}
+
 /// Eventos que el núcleo envía a la interfaz del Chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -222,6 +298,15 @@ pub enum CoreEvent {
     DownloadsList {
         items: Vec<DownloadItemView>,
     },
+    BookmarksList {
+        items: Vec<BookmarkItemView>,
+    },
+    PerfSettings {
+        settings: PerfSettingsView,
+    },
+    ZoomChanged {
+        percent: u32,
+    },
     ModulesSnapshot {
         modules: Vec<ModuleView>,
     },
@@ -245,6 +330,19 @@ pub enum CoreEvent {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         manifest_json: Option<String>,
+    },
+    QuickAiStatus {
+        status: Box<QuickAiStatusView>,
+    },
+    AiChatResponse {
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Box<AiChatResult>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    CanvasState {
+        canvas_json: Option<String>,
     },
     BackupStatus {
         ok: bool,
@@ -303,7 +401,21 @@ fn search_url_for_engine(query: &str, engine: &str) -> String {
         "duckduckgo" => format!("https://duckduckgo.com/?q={encoded}"),
         "bing" => format!("https://www.bing.com/search?q={encoded}"),
         "youtube" => format!("https://www.youtube.com/results?search_query={encoded}"),
+        "github" => format!("https://github.com/search?q={encoded}"),
+        "wikipedia" => format!("https://es.wikipedia.org/w/index.php?search={encoded}"),
         _ => format!("https://www.google.com/search?q={encoded}"),
+    }
+}
+
+fn bang_engine(token: &str) -> Option<&'static str> {
+    match token.to_ascii_lowercase().as_str() {
+        "!g" | "!google" => Some("google"),
+        "!yt" | "!youtube" => Some("youtube"),
+        "!ddg" | "!duck" => Some("duckduckgo"),
+        "!gh" | "!github" => Some("github"),
+        "!w" | "!wiki" => Some("wikipedia"),
+        "!b" | "!bing" => Some("bing"),
+        _ => None,
     }
 }
 
@@ -324,6 +436,19 @@ pub fn normalize_navigation_with_engine(raw: &str, engine: &str) -> Option<Strin
     }
     if input.starts_with("millm://") || input.starts_with("about:") {
         return Some(input.to_string());
+    }
+    if let Some(target_url) = input
+        .strip_prefix('!')
+        .and_then(|s| s.split_once(char::is_whitespace))
+        .and_then(|(tok, rest)| {
+            let q = rest.trim();
+            (!q.is_empty())
+                .then(|| bang_engine(&format!("!{tok}")))
+                .flatten()
+                .map(|eng| search_url_for_engine(q, eng))
+        })
+    {
+        return Some(target_url);
     }
     if let Some((scheme, _)) = input.split_once("://") {
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
@@ -507,6 +632,24 @@ pub fn dispatch(
             events.push(CoreEvent::Log { entry });
             events.push(snapshot_event(state, ctx.safe_mode));
         }
+        UiMessage::ReopenClosedTab => {
+            if let Some(tab) = state.reopen_last_closed(ctx.now) {
+                let entry = console.info(
+                    format!("Pestaña reabierta: {} -> {}", tab.id, tab.url),
+                    ctx.now,
+                );
+                events.push(CoreEvent::Log { entry });
+                events.push(CoreEvent::Navigate {
+                    tab_id: tab.id.clone(),
+                    url: tab.url,
+                });
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: "No hay pestañas cerradas recientes para reabrir.".to_string(),
+                });
+            }
+        }
         UiMessage::Log { message } => {
             let entry = console.info(message, ctx.now);
             events.push(CoreEvent::Log { entry });
@@ -609,6 +752,18 @@ mod tests {
         assert_eq!(
             normalize_navigation_with_engine("lofi", "youtube").as_deref(),
             Some("https://www.youtube.com/results?search_query=lofi")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("tokio", "github").as_deref(),
+            Some("https://github.com/search?q=tokio")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("!yt rust tutorial", "google").as_deref(),
+            Some("https://www.youtube.com/results?search_query=rust+tutorial")
+        );
+        assert_eq!(
+            normalize_navigation_with_engine("!gh wry webview", "google").as_deref(),
+            Some("https://github.com/search?q=wry+webview")
         );
         assert_eq!(
             normalize_navigation("millm://newtab").as_deref(),
