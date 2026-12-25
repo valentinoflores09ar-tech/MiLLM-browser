@@ -17,49 +17,48 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const RULES_FILE: &str = "net_rules.json";
+pub const BLOCKLIST_FILE: &str = "blocklist.txt";
 
-/// Dominios publicitarios y de rastreo de alto ruido que el Escudo Nativo
-/// bloquea por defecto (sin romper GitHub, YouTube, Google Search ni CDNs).
-const BUILTIN_SHIELD_PATTERNS: &[&str] = &[
-    "||doubleclick.net^",
-    "||googlesyndication.com^",
-    "||googleadservices.com^",
-    "||adservice.google.com^",
-    "||adnxs.com^",
-    "||taboola.com^",
-    "||outbrain.com^",
-    "||criteo.com^",
-    "||criteo.net^",
-    "||rubiconproject.com^",
-    "||pubmatic.com^",
-    "||openx.net^",
-    "||casalemedia.com^",
-    "||advertising.com^",
-    "||adsystem.com^",
-    "||moatads.com^",
-    "||scorecardresearch.com^",
-    "||quantserve.com^",
-    "||hotjar.com^",
-    "||popads.net^",
-    "||propellerads.com^",
-    "||adsterra.com^",
-    "||exoclick.com^",
-    "||mgid.com^",
-    "||teads.tv^",
-    "||smartadserver.com^",
-];
+/// Lista liviana integrada (`assets/blocklist.txt`) de redes publicitarias y trackers
+/// (no bloquea YouTube, `googlevideo.com`, `ytimg.com`, GitHub ni Google Search).
+const EMBEDDED_BLOCKLIST: &str = include_str!("../../assets/blocklist.txt");
+
+fn parse_blocklist_text(raw: &str, prefix: &str) -> Vec<NetRule> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
+        .enumerate()
+        .map(|(idx, line)| {
+            let pattern = if line.starts_with("||")
+                || line.starts_with("*.")
+                || line.contains('/')
+                || line.contains('*')
+            {
+                line.to_string()
+            } else {
+                format!("||{line}^")
+            };
+            NetRule {
+                id: Some(format!("{prefix}-{}", idx + 1)),
+                action: NetAction::Block,
+                pattern,
+            }
+        })
+        .collect()
+}
 
 /// Devuelve las reglas base del Escudo Anti-Ads/Trackers integrado.
 pub fn builtin_shield_rules() -> Vec<NetRule> {
-    BUILTIN_SHIELD_PATTERNS
-        .iter()
-        .enumerate()
-        .map(|(idx, pat)| NetRule {
-            id: Some(format!("shield-{}", idx + 1)),
-            action: NetAction::Block,
-            pattern: (*pat).to_string(),
-        })
-        .collect()
+    parse_blocklist_text(EMBEDDED_BLOCKLIST, "shield")
+}
+
+/// Carga reglas opcionales adicionales desde `<data_dir>/blocklist.txt`.
+pub fn load_blocklist_file(data_dir: &Path) -> Vec<NetRule> {
+    let path = data_dir.join(BLOCKLIST_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_blocklist_text(&raw, "user-bl")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -318,7 +317,7 @@ mod tests {
     #[test]
     fn escudo_integrado_bloquea_trackers_y_respeta_sitios_normales() {
         let shield = RulesEngine::from_rules(builtin_shield_rules());
-        assert!(shield.len() >= 20);
+        assert!(shield.len() >= 50);
         assert!(shield
             .match_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js")
             .is_some());
@@ -328,6 +327,9 @@ mod tests {
         assert!(shield.match_url("https://github.com/rust-lang/rust").is_none());
         assert!(shield
             .match_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .is_none());
+        assert!(shield
+            .match_url("https://rr1---sn-example.googlevideo.com/videoplayback")
             .is_none());
     }
 }

@@ -67,7 +67,10 @@
 
   // ---------------- Eco GPU (YouTube H.264 QuickSync + sin Ambient Canvas 60fps) ----------------
   (function applyEcoGpuOptimizations() {
-    if (!bootCfg || !bootCfg.eco_gpu) return;
+    var forceH264 = (typeof bootCfg.youtube_h264 === "boolean")
+      ? bootCfg.youtube_h264
+      : Boolean(bootCfg && bootCfg.eco_gpu);
+    if (!forceH264) return;
     var host = String(location.hostname || "").toLowerCase();
     var isYouTube =
       host === "youtube.com" ||
@@ -206,6 +209,73 @@
         };
       }
     } catch (_) {}
+  })();
+
+  // ---------------- Pestañas perezosas (0 MB) + protección de formularios + scroll ----------------
+  (function applyTabLifecycleHelpers() {
+    function anchorUrlFromEvent(ev) {
+      var target = ev.target;
+      while (target && target !== document && target.tagName !== "A") {
+        target = target.parentElement;
+      }
+      if (!target || !target.href) return null;
+      var href = String(target.href);
+      if (href.indexOf("http://") === 0 || href.indexOf("https://") === 0) return href;
+      return null;
+    }
+
+    document.addEventListener("click", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.button === 0) {
+        var url = anchorUrlFromEvent(ev);
+        if (url) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          post({ type: "sdk_open_background", url: url });
+        }
+      }
+    }, true);
+
+    document.addEventListener("auxclick", function (ev) {
+      if (ev.button === 1) {
+        var url = anchorUrlFromEvent(ev);
+        if (url) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          post({ type: "sdk_open_background", url: url });
+        }
+      }
+    }, true);
+
+    var formDirtySent = false;
+    function markDirty(val) {
+      if (formDirtySent === val) return;
+      formDirtySent = val;
+      post({ type: "sdk_form_dirty", dirty: val });
+    }
+    document.addEventListener("input", function (ev) {
+      var el = ev.target;
+      if (!el) return;
+      var tag = el.tagName;
+      if (tag === "TEXTAREA" || el.isContentEditable || (tag === "INPUT" && el.type !== "search" && el.type !== "password")) {
+        markDirty(true);
+      }
+    }, { passive: true, capture: true });
+    document.addEventListener("submit", function () {
+      markDirty(false);
+    }, true);
+
+    var scrollTimer = null;
+    var lastScrollY = -1;
+    window.addEventListener("scroll", function () {
+      if (scrollTimer) clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(function () {
+        var y = Math.max(0, Math.round(window.scrollY || 0));
+        if (y !== lastScrollY) {
+          lastScrollY = y;
+          post({ type: "sdk_scroll_pos", scroll_y: y });
+        }
+      }, 1500);
+    }, { passive: true });
   })();
 
   function sendLog(moduleId, message) {

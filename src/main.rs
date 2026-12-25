@@ -20,7 +20,7 @@ mod vault;
 
 use std::path::PathBuf;
 
-use crate::core::app_state::{AppState, DEFAULT_SLEEP_AFTER_SECS};
+use crate::core::app_state::{AppState, DEFAULT_MAX_LIVE_TABS, DEFAULT_SLEEP_AFTER_SECS};
 use crate::core::console::Console;
 use crate::core::safe_mode;
 use crate::shell::window::InitialPayload;
@@ -113,6 +113,13 @@ fn run() -> anyhow::Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|s| s.clamp(30, 7_200))
         .unwrap_or(DEFAULT_SLEEP_AFTER_SECS);
+    state.max_live_tabs = db
+        .get_setting("max_live_tabs")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 12))
+        .unwrap_or(DEFAULT_MAX_LIVE_TABS);
     if let Ok(Some(engine)) = db.get_setting("search_engine") {
         state.set_search_engine(&engine);
     }

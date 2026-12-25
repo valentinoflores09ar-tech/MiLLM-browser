@@ -1,4 +1,4 @@
-// MiLLM Browser — Chrome UI (v1.2 · Eco GPU + Multi-IA + Lienzo Vivo).
+// MiLLM Browser — Chrome UI (v1.3 · Fase 1 RAM/CPU + Eco GPU + Multi-IA + Lienzo Vivo).
 // Comunica con el núcleo Rust por IPC nativo de wry: window.ipc.postMessage(JSON).
 // Rust responde invocando window.__millmRecv(evento).
 (() => {
@@ -207,6 +207,7 @@
     privateMode: false,
     safeMode: false,
     sleepAfterSecs: 120,
+    maxLiveTabs: 3,
     searchEngine: "google",
     zoomPercent: 100,
     logs: [],
@@ -215,7 +216,7 @@
     wasmModules: [],
     vault: { exists: false, unlocked: false, entries: [] },
     quickAi: { active_provider: "deepseek", providers: [] },
-    perf: { gpu_mode: "eco", network_mode: "direct", builtin_shield: true, restart_needed: false },
+    perf: { gpu_mode: "eco", network_mode: "direct", builtin_shield: true, youtube_h264: true, max_live_tabs: 3, restart_needed: false },
     telemetry: null,
     history: [],
     downloads: [],
@@ -236,6 +237,11 @@
 
   let toastTimer = null;
   let loadTimer = null;
+  let layoutRaf = 0;
+  let lastLayoutKey = "";
+  let lastTabsSig = "";
+  let lastBookmarksSig = "";
+  let lastSuggestionsSig = "";
 
   function nowSec() { return Math.floor(Date.now() / 1000); }
 
@@ -279,23 +285,31 @@
   }
 
   function isWebTab(tab) {
-    return Boolean(tab && tab.url && tab.url !== "millm://newtab" && !tab.sleeping);
+    return Boolean(tab && tab.url && tab.url !== "millm://newtab" && !tab.sleeping && tab.lifecycle !== "discarded");
   }
 
   // --------------------------------------------------- layout Multi-WebView
 
   function syncLayout() {
-    const topEl = $("chromeTop");
-    const top = Math.ceil(topEl ? topEl.getBoundingClientRect().height : 84);
-    document.documentElement.style.setProperty("--chrome-top-h", top + "px");
-    const cur = activeTab();
-    const showingWeb = isWebTab(cur) && !app.settingsOpen && !app.consoleOpen && !app.aiExpanded;
-    document.body.classList.toggle("web-active", showingWeb);
-    send({
-      type: "set_layout",
-      top,
-      bottom: 0,
-      content_visible: !app.settingsOpen && !app.consoleOpen && !app.aiExpanded
+    if (layoutRaf) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = 0;
+      const topEl = $("chromeTop");
+      const top = Math.ceil(topEl ? topEl.getBoundingClientRect().height : 84);
+      const cur = activeTab();
+      const contentVisible = !app.settingsOpen && !app.consoleOpen && !app.aiExpanded;
+      const showingWeb = isWebTab(cur) && contentVisible;
+      const key = top + "|" + (contentVisible ? 1 : 0) + "|" + (showingWeb ? 1 : 0);
+      if (key === lastLayoutKey) return;
+      lastLayoutKey = key;
+      document.documentElement.style.setProperty("--chrome-top-h", top + "px");
+      document.body.classList.toggle("web-active", showingWeb);
+      send({
+        type: "set_layout",
+        top,
+        bottom: 0,
+        content_visible: contentVisible
+      });
     });
   }
 
@@ -351,6 +365,7 @@
       btn.type = "button";
       btn.className = "shortcut-tile";
       btn.title = item.url;
+      btn.dataset.navUrl = item.url;
       const iconWrap = document.createElement("span");
       iconWrap.className = "tile-icon tile-" + (item.kind || "custom");
       iconWrap.appendChild(makeTileIconSvg(item.kind));
@@ -359,7 +374,6 @@
       lbl.textContent = item.label;
       btn.appendChild(iconWrap);
       btn.appendChild(lbl);
-      btn.addEventListener("click", () => submitNavigation(item.url));
       grid.appendChild(btn);
     });
   }
@@ -367,6 +381,9 @@
   function updateOmniboxSuggestions() {
     const dl = $("omniSuggestions");
     if (!dl) return;
+    const sig = app.bookmarks.map((b) => b.url).join(",") + "|" + app.history.slice(0, 25).map((h) => h.url).join(",");
+    if (sig === lastSuggestionsSig) return;
+    lastSuggestionsSig = sig;
     dl.textContent = "";
     const seen = new Set();
     const pushUrl = (url, title) => {
@@ -405,7 +422,14 @@
         ? app.canvasState.bookmarks_bar
         : app.bookmarks.length > 0);
 
-    bar.classList.toggle("hidden", !showBar || app.bookmarks.length === 0);
+    const visible = showBar && app.bookmarks.length > 0;
+    const sig = (visible ? "1" : "0") + "|" + app.bookmarks.map((b) => b.url + ":" + (b.title || "")).join("\n");
+    if (sig === lastBookmarksSig) {
+      updateOmniboxSuggestions();
+      return;
+    }
+    lastBookmarksSig = sig;
+    bar.classList.toggle("hidden", !visible);
     bar.textContent = "";
     app.bookmarks.forEach((bm) => {
       const chip = document.createElement("div");
@@ -413,19 +437,16 @@
       const open = document.createElement("button");
       open.type = "button";
       open.className = "bm-open";
+      open.dataset.bmOpen = bm.url;
       open.textContent = bm.title || bm.url.replace(/^https?:\/\//, "");
       open.title = bm.url;
-      open.addEventListener("click", () => submitNavigation(bm.url));
 
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "bm-remove";
+      rm.dataset.bmRemove = bm.url;
       rm.textContent = "×";
       rm.title = "Quitar marcador";
-      rm.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        dispatch({ type: "remove_bookmark", url: bm.url });
-      });
       chip.appendChild(open);
       chip.appendChild(rm);
       bar.appendChild(chip);
@@ -486,7 +507,7 @@
     const options = Object.assign({ persist: true, recordUndo: true }, opts || {});
     if (options.recordUndo) {
       app.canvasUndoStack.push(JSON.parse(JSON.stringify(app.canvasState || {})));
-      if (app.canvasUndoStack.length > 15) app.canvasUndoStack.shift();
+      if (app.canvasUndoStack.length > 10) app.canvasUndoStack.shift();
     }
 
     if (patch.reset) {
@@ -545,26 +566,42 @@
   function renderTabs() {
     const strip = $("tabStrip");
     const newTabBtn = $("btnNewTab");
+    const sig = app.activeTab + "|" + app.tabs.map((t) =>
+      [t.id, t.url, t.title, t.lifecycle || (t.sleeping ? "discarded" : "active"), t.pinned ? 1 : 0, t.has_audio ? 1 : 0, t.private ? 1 : 0].join("~")
+    ).join("\n");
+    if (sig === lastTabsSig) {
+      return;
+    }
+    lastTabsSig = sig;
     strip.textContent = "";
     app.tabs.forEach((tab) => {
+      const lc = tab.lifecycle || (tab.sleeping ? "discarded" : (tab.id === app.activeTab ? "active" : "frozen"));
       const el = document.createElement("div");
       el.className = "tab" +
         (tab.id === app.activeTab ? " active" : "") +
-        (tab.sleeping ? " sleeping" : "") +
+        (lc === "discarded" ? " sleeping discarded" : (lc === "frozen" ? " frozen" : "")) +
+        (tab.pinned ? " pinned" : "") +
         (tab.private ? " private" : "");
+      el.dataset.tabId = tab.id;
       el.setAttribute("role", "tab");
       el.setAttribute("aria-selected", tab.id === app.activeTab ? "true" : "false");
-      el.title = (tab.title || tab.url || "Nueva pestaña") + (tab.sleeping ? " (dormida)" : "");
+      const lcLabel = lc === "discarded" ? "descartada · 0 MB" : (lc === "frozen" ? "congelada" : "activa");
+      el.title = (tab.title || tab.url || "Nueva pestaña") + " (" + lcLabel + (tab.pinned ? " · fijada" : "") + ")";
 
       const dot = document.createElement("span");
       dot.className = "tab-dot";
       el.appendChild(dot);
 
-      if (tab.sleeping) {
+      if (lc === "discarded") {
         const z = document.createElement("span");
         z.className = "tab-sleep";
-        z.textContent = "z";
+        z.textContent = "0M";
         el.appendChild(z);
+      } else if (tab.has_audio) {
+        const a = document.createElement("span");
+        a.className = "tab-sleep";
+        a.textContent = "♪";
+        el.appendChild(a);
       }
 
       const label = document.createElement("span");
@@ -574,23 +611,24 @@
         : (tab.url && tab.url !== "millm://newtab" ? tab.url.replace(/^https?:\/\//, "") : "Nueva pestaña");
       label.textContent = displayTitle;
 
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = "tab-pin";
+      pin.dataset.pinTab = tab.id;
+      pin.setAttribute("aria-label", tab.pinned ? "Desfijar pestaña" : "Fijar pestaña");
+      pin.title = tab.pinned ? "Desfijar pestaña" : "Fijar pestaña (protege contra descarte)";
+      pin.textContent = tab.pinned ? "●" : "○";
+
       const close = document.createElement("button");
       close.type = "button";
       close.className = "tab-close";
+      close.dataset.closeTab = tab.id;
       close.setAttribute("aria-label", "Cerrar pestaña");
       close.title = app.tabs.length <= 1 ? "Cerrar navegador" : "Cerrar pestaña (Ctrl+W)";
       close.appendChild(makeSvg("0 0 12 12", 11, 11, ["M3 3l6 6M9 3l-6 6"], { sw: "1.7" }));
-      close.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        dispatch({ type: "close_tab", tab_id: tab.id });
-      });
 
-      el.addEventListener("click", () => {
-        setSettings(false);
-        setConsole(false);
-        dispatch({ type: "activate_tab", tab_id: tab.id });
-      });
       el.appendChild(label);
+      el.appendChild(pin);
       el.appendChild(close);
       strip.appendChild(el);
     });
@@ -627,6 +665,12 @@
     if (sleepSelect && String(app.sleepAfterSecs) !== sleepSelect.value) {
       const opt = Array.from(sleepSelect.options).find((o) => Number(o.value) === app.sleepAfterSecs);
       if (opt) sleepSelect.value = opt.value;
+    }
+
+    const maxLiveSelect = $("maxLiveTabsSelect");
+    if (maxLiveSelect && String(app.maxLiveTabs) !== maxLiveSelect.value) {
+      const opt = Array.from(maxLiveSelect.options).find((o) => Number(o.value) === app.maxLiveTabs);
+      if (opt) maxLiveSelect.value = opt.value;
     }
 
     renderSearchEngineUi();
@@ -880,6 +924,7 @@
     }
 
     app.chatHistory.push({ role: "user", content: text });
+    if (app.chatHistory.length > 60) app.chatHistory.splice(0, app.chatHistory.length - 60);
     app.aiBusy = true;
     renderChatMessages();
 
@@ -960,7 +1005,7 @@
       level: entry.level || "info",
       message: String(entry.message || "")
     });
-    if (app.logs.length > 500) app.logs.shift();
+    if (app.logs.length > 200) app.logs.shift();
     if (app.consoleOpen) renderLogs();
   }
 
@@ -1078,15 +1123,21 @@
     if ($("gpuModeSelect")) $("gpuModeSelect").value = p.gpu_mode || "eco";
     if ($("networkModeSelect")) $("networkModeSelect").value = p.network_mode || "direct";
     if ($("chkBuiltinShield")) $("chkBuiltinShield").checked = Boolean(p.builtin_shield);
+    if ($("chkYoutubeH264")) $("chkYoutubeH264").checked = p.youtube_h264 !== false;
+    if ($("maxLiveTabsSelect")) $("maxLiveTabsSelect").value = String(p.max_live_tabs || app.maxLiveTabs || 3);
     if ($("perfRestartBadge")) $("perfRestartBadge").classList.toggle("hidden", !p.restart_needed);
   }
 
   function savePerfSettings() {
+    const maxLive = Number($("maxLiveTabsSelect") && $("maxLiveTabsSelect").value) || 3;
+    app.maxLiveTabs = maxLive;
     dispatch({
       type: "set_perf_settings",
       gpu_mode: $("gpuModeSelect").value || "eco",
       network_mode: $("networkModeSelect").value || "direct",
-      builtin_shield: Boolean($("chkBuiltinShield").checked)
+      builtin_shield: Boolean($("chkBuiltinShield").checked),
+      youtube_h264: Boolean($("chkYoutubeH264") && $("chkYoutubeH264").checked),
+      max_live_tabs: maxLive
     });
   }
 
@@ -1341,10 +1392,7 @@
       btn.className = "history-url";
       btn.textContent = (item.title ? item.title + " — " : "") + item.url;
       btn.title = item.url;
-      btn.addEventListener("click", () => {
-        setSettings(false);
-        dispatch({ type: "new_tab", url: item.url });
-      });
+      btn.dataset.historyUrl = item.url;
       const ts = document.createElement("span");
       ts.className = "muted small";
       ts.textContent = fmtTime(item.visited_at);
@@ -1405,6 +1453,7 @@
     app.privateMode = Boolean(ev.private_mode);
     app.safeMode = Boolean(ev.safe_mode);
     if (typeof ev.sleep_after_secs === "number") app.sleepAfterSecs = ev.sleep_after_secs;
+    if (typeof ev.max_live_tabs === "number") app.maxLiveTabs = ev.max_live_tabs;
     if (typeof ev.search_engine === "string" && SEARCH_ENGINES[ev.search_engine]) {
       app.searchEngine = ev.search_engine;
     }
@@ -1429,11 +1478,31 @@
         break;
       case "navigate":
         app.tabs = app.tabs.map((t) =>
-          t.id === ev.tab_id ? Object.assign({}, t, { url: ev.url, sleeping: false }) : t
+          t.id === ev.tab_id ? Object.assign({}, t, { url: ev.url, sleeping: false, lifecycle: "active" }) : t
         );
         setLoading(ev.url && ev.url !== "millm://newtab");
         renderChrome();
         break;
+      case "memory_stats": {
+        const meter = $("btnRamMeter");
+        if (meter) {
+          const ramMb = Math.round(Number(ev.total_ram_mb) || 0);
+          const live = Number(ev.live_tabs) || 0;
+          const frozen = Number(ev.frozen_tabs) || 0;
+          const discarded = Number(ev.discarded_tabs) || 0;
+          const procs = Number(ev.process_count) || 1;
+          const blocked = Number(ev.blocked_requests) || 0;
+          meter.textContent = "RAM " + ramMb + " MB · " + live + "/" + app.maxLiveTabs;
+          meter.title =
+            "Procesos: " + procs +
+            " · Vivas: " + live +
+            " · Congeladas: " + frozen +
+            " · Descartadas (0 MB): " + discarded +
+            " · Bloqueados: " + blocked +
+            " · Clic para recortar RAM";
+        }
+        break;
+      }
       case "proxy_info": {
         const countEl = $("shieldCount");
         if (countEl) countEl.textContent = String(ev.rules || 0);
@@ -1481,6 +1550,7 @@
             content: "Error: " + String(ev.error || "No se pudo completar la consulta."),
             isError: true
           });
+          if (app.chatHistory.length > 60) app.chatHistory.splice(0, app.chatHistory.length - 60);
           renderChatMessages();
           break;
         }
@@ -1499,6 +1569,7 @@
           moduleJson: res.module_manifest_json || null,
           moduleName: res.module_name || null
         });
+        if (app.chatHistory.length > 60) app.chatHistory.splice(0, app.chatHistory.length - 60);
         renderChatMessages();
         break;
       }
@@ -1624,7 +1695,26 @@
       renderChrome();
       return;
     }
-    if (msg.type === "toggle_private") { app.privateMode = !app.privateMode; renderChrome(); }
+    if (msg.type === "toggle_private") { app.privateMode = !app.privateMode; renderChrome(); return; }
+    if (msg.type === "new_background_tab" && msg.url) {
+      const id = "tab-" + (Date.now() % 100000);
+      app.tabs.push({ id, url: msg.url, title: msg.url, sleeping: true, lifecycle: "discarded", private: app.privateMode });
+      renderChrome();
+      return;
+    }
+    if (msg.type === "toggle_pin_tab") {
+      app.tabs = app.tabs.map((t) => t.id === msg.tab_id ? Object.assign({}, t, { pinned: !t.pinned }) : t);
+      renderChrome();
+      return;
+    }
+    if (msg.type === "set_max_live_tabs" && typeof msg.limit === "number") {
+      app.maxLiveTabs = msg.limit;
+      renderChrome();
+      return;
+    }
+    if (msg.type === "trim_memory_now") {
+      showToast("Recorte de RAM simulado en modo vista previa.", false);
+    }
   }
 
   // ------------------------------------------------------------ eventos UI
@@ -1795,10 +1885,73 @@
     btn.addEventListener("click", () => switchSettingsTab(btn.dataset.stab));
   });
 
-  // ---- Rendimiento GPU / Red ----
+  // ---- Rendimiento GPU / Red / Ciclo de vida ----
   $("gpuModeSelect").addEventListener("change", savePerfSettings);
   $("networkModeSelect").addEventListener("change", savePerfSettings);
   $("chkBuiltinShield").addEventListener("change", savePerfSettings);
+  if ($("chkYoutubeH264")) $("chkYoutubeH264").addEventListener("change", savePerfSettings);
+  if ($("maxLiveTabsSelect")) $("maxLiveTabsSelect").addEventListener("change", savePerfSettings);
+  if ($("btnRamMeter")) {
+    $("btnRamMeter").addEventListener("click", () => {
+      dispatch({ type: "trim_memory_now" });
+      showToast("Recortando working set de procesos...", false);
+    });
+  }
+
+  // ---- Listeners delegados (evitan fugas de memoria en re-renders) ----
+  $("tabStrip").addEventListener("click", (ev) => {
+    const closeBtn = ev.target.closest("[data-close-tab]");
+    if (closeBtn) {
+      ev.stopPropagation();
+      dispatch({ type: "close_tab", tab_id: closeBtn.dataset.closeTab });
+      return;
+    }
+    const pinBtn = ev.target.closest("[data-pin-tab]");
+    if (pinBtn) {
+      ev.stopPropagation();
+      dispatch({ type: "toggle_pin_tab", tab_id: pinBtn.dataset.pinTab });
+      return;
+    }
+    const tabEl = ev.target.closest(".tab");
+    if (tabEl && tabEl.dataset.tabId) {
+      setSettings(false);
+      setConsole(false);
+      dispatch({ type: "activate_tab", tab_id: tabEl.dataset.tabId });
+    }
+  });
+  $("tabStrip").addEventListener("auxclick", (ev) => {
+    if (ev.button !== 1) return;
+    const tabEl = ev.target.closest(".tab");
+    if (tabEl && tabEl.dataset.tabId) {
+      ev.preventDefault();
+      dispatch({ type: "close_tab", tab_id: tabEl.dataset.tabId });
+    }
+  });
+  $("bookmarksBar").addEventListener("click", (ev) => {
+    const rmBtn = ev.target.closest("[data-bm-remove]");
+    if (rmBtn) {
+      ev.stopPropagation();
+      dispatch({ type: "remove_bookmark", url: rmBtn.dataset.bmRemove });
+      return;
+    }
+    const openBtn = ev.target.closest("[data-bm-open]");
+    if (openBtn && openBtn.dataset.bmOpen) {
+      submitNavigation(openBtn.dataset.bmOpen);
+    }
+  });
+  $("shortcutGrid").addEventListener("click", (ev) => {
+    const tile = ev.target.closest("[data-nav-url]");
+    if (tile && tile.dataset.navUrl) {
+      submitNavigation(tile.dataset.navUrl);
+    }
+  });
+  $("historyList").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-history-url]");
+    if (btn && btn.dataset.historyUrl) {
+      setSettings(false);
+      dispatch({ type: "new_tab", url: btn.dataset.historyUrl });
+    }
+  });
 
   // ---- Módulos e IA ----
   $("btnPromptGuide").addEventListener("click", () => {

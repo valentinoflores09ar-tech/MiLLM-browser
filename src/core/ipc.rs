@@ -15,6 +15,10 @@ use crate::storage::backup::BackupSummary;
 use crate::telemetry::{FeedbackLink, TelemetryStatus};
 use crate::vault::{QuickAiStatusView, VaultStatusView};
 
+fn default_true() -> bool {
+    true
+}
+
 /// Mensajes que la interfaz del Chrome envía al núcleo.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -33,12 +37,22 @@ pub enum UiMessage {
         #[serde(default)]
         url: Option<String>,
     },
+    NewBackgroundTab {
+        url: String,
+    },
     CloseTab {
         tab_id: String,
     },
     ActivateTab {
         tab_id: String,
     },
+    TogglePinTab {
+        tab_id: String,
+    },
+    SetMaxLiveTabs {
+        limit: usize,
+    },
+    TrimMemoryNow,
     Navigate {
         url: String,
     },
@@ -89,6 +103,10 @@ pub enum UiMessage {
         gpu_mode: String,
         network_mode: String,
         builtin_shield: bool,
+        #[serde(default = "default_true")]
+        youtube_h264: bool,
+        #[serde(default)]
+        max_live_tabs: Option<usize>,
     },
     // --- Módulos (Fase 3) ---
     ListModules,
@@ -256,6 +274,8 @@ pub struct PerfSettingsView {
     pub gpu_mode: String,
     pub network_mode: String,
     pub builtin_shield: bool,
+    pub youtube_h264: bool,
+    pub max_live_tabs: usize,
     pub restart_needed: bool,
 }
 
@@ -269,7 +289,16 @@ pub enum CoreEvent {
         private_mode: bool,
         safe_mode: bool,
         sleep_after_secs: u64,
+        max_live_tabs: usize,
         search_engine: String,
+    },
+    MemoryStats {
+        total_ram_mb: f64,
+        process_count: usize,
+        live_tabs: usize,
+        frozen_tabs: usize,
+        discarded_tabs: usize,
+        blocked_requests: u64,
     },
     Navigate {
         tab_id: String,
@@ -391,6 +420,7 @@ pub fn snapshot_event(state: &AppState, safe_mode: bool) -> CoreEvent {
         private_mode: state.private_mode(),
         safe_mode,
         sleep_after_secs: state.sleep_after_secs,
+        max_live_tabs: state.max_live_tabs,
         search_engine: state.search_engine().to_string(),
     }
 }
@@ -542,6 +572,33 @@ pub fn dispatch(
                     message: format!("No existe la pestaña {tab_id}"),
                 });
             }
+        }
+        UiMessage::TogglePinTab { tab_id } => {
+            if let Some(pinned) = state.toggle_pin(&tab_id) {
+                let entry = console.info(
+                    format!(
+                        "Pestaña {tab_id} {}",
+                        if pinned { "fijada (protegida contra descarte)." } else { "desfijada." }
+                    ),
+                    ctx.now,
+                );
+                events.push(CoreEvent::Log { entry });
+                events.push(snapshot_event(state, ctx.safe_mode));
+            } else {
+                events.push(CoreEvent::Error {
+                    message: format!("No existe la pestaña {tab_id}"),
+                });
+            }
+        }
+        UiMessage::SetMaxLiveTabs { limit } => {
+            let clamped = limit.clamp(1, 12);
+            state.max_live_tabs = clamped;
+            let entry = console.info(
+                format!("Límite de pestañas vivas en RAM: {clamped}."),
+                ctx.now,
+            );
+            events.push(CoreEvent::Log { entry });
+            events.push(snapshot_event(state, ctx.safe_mode));
         }
         UiMessage::Navigate { url } => {
             let Some(tab_id) = state.active_tab_id().map(str::to_string) else {

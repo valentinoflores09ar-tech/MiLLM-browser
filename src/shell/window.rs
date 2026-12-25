@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -42,9 +43,10 @@ use crate::core::ipc::{
 };
 use crate::core::safe_mode::{self, CrashState};
 use crate::modules::{self, ModuleHandleCtx, ModuleManager};
-use crate::proxy::rules_engine::builtin_shield_rules;
+use crate::proxy::rules_engine::{builtin_shield_rules, load_blocklist_file};
 use crate::proxy::{self, ProxyEvent, RulesEngine};
 use crate::sandbox::{self, SandboxRegistry, SandboxRunReport, SandboxVerdict};
+use crate::shell::win_webview2;
 use crate::storage::backup;
 use crate::storage::db::Db;
 use crate::telemetry::{self, TelemetryStatus, DEFAULT_GITHUB_REPO};
@@ -60,6 +62,7 @@ const STYLES_MARKER: &str = "/*{{MILLM_STYLES}}*/";
 const SCRIPT_MARKER: &str = "/*{{MILLM_SCRIPT}}*/";
 
 const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_SDK_KEY_BYTES: usize = 128;
 const MAX_SDK_VAL_BYTES: usize = 64 * 1024;
 const MAX_SDK_LOG_CHARS: usize = 500;
@@ -111,6 +114,15 @@ enum ContentSdkMessage {
     SdkShieldBlocked {
         host: String,
         rule: String,
+    },
+    SdkOpenBackground {
+        url: String,
+    },
+    SdkFormDirty {
+        dirty: bool,
+    },
+    SdkScrollPos {
+        scroll_y: u32,
     },
     SdkPageContext {
         req_id: String,
@@ -195,18 +207,20 @@ pub fn webview2_args_for_mode(mode: &str) -> &'static str {
     match normalize_gpu_mode(mode) {
         "software" => {
             "--disable-gpu --disable-gpu-compositing --process-per-site --renderer-process-limit=3 \
-             --disk-cache-size=268435456 --media-cache-size=67108864 --enable-quic \
+             --disk-cache-size=52428800 --media-cache-size=33554432 \
+             --js-flags=--max-old-space-size=256 --disable-gpu-shader-disk-cache --enable-quic \
              --disable-background-networking \
              --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
         }
         "normal" => {
-            "--disk-cache-size=536870912 --enable-quic \
+            "--disk-cache-size=134217728 --enable-quic \
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter"
         }
         _ => {
-            "--process-per-site --renderer-process-limit=3 --disk-cache-size=268435456 \
-             --media-cache-size=67108864 --enable-quic --enable-zero-copy \
+            "--process-per-site --renderer-process-limit=3 --disk-cache-size=52428800 \
+             --media-cache-size=33554432 --js-flags=--max-old-space-size=256 \
+             --disable-gpu-shader-disk-cache --enable-quic --enable-zero-copy \
              --disable-background-networking \
              --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
@@ -363,7 +377,10 @@ struct BrowserShell {
     gpu_mode: String,
     network_mode: String,
     builtin_shield: bool,
+    youtube_h264: bool,
     zoom_percent: u32,
+    blocked_requests: Arc<AtomicU64>,
+    was_minimized: bool,
 
     base_rules: RulesEngine,
     rules: Arc<RwLock<RulesEngine>>,
@@ -456,35 +473,108 @@ impl BrowserShell {
         self.sync_tab_views();
     }
 
+    fn collect_all_webview_pids(&self) -> Vec<u32> {
+        let mut pids = win_webview2::collect_webview_pids(&self.chrome_webview);
+        for wv in self.tab_views.values() {
+            pids.extend(win_webview2::collect_webview_pids(wv));
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn trim_all_working_sets(&self) -> usize {
+        let pids = self.collect_all_webview_pids();
+        win_webview2::trim_working_sets(&pids)
+    }
+
+    fn refresh_background_audio_flags(&mut self) {
+        let active_id = self.state.active_tab_id().map(str::to_string);
+        let bg_audio: Vec<(String, bool)> = self
+            .tab_views
+            .iter()
+            .filter(|(id, _)| active_id.as_deref() != Some(id.as_str()))
+            .map(|(id, wv)| (id.clone(), win_webview2::is_playing_audio(wv)))
+            .collect();
+        for (id, playing) in bg_audio {
+            self.state.set_tab_audio(&id, playing);
+        }
+    }
+
+    fn emit_memory_stats(&mut self, now: u64) {
+        self.refresh_background_audio_flags();
+        let pids = self.collect_all_webview_pids();
+        let (total_ram_mb, process_count) = win_webview2::measure_total_ram_mb(&pids);
+        let (live_tabs, frozen_tabs, discarded_tabs) = self.state.lifecycle_counts();
+        let blocked_requests = self.blocked_requests.load(Ordering::Relaxed);
+        self.push_event(
+            &CoreEvent::MemoryStats {
+                total_ram_mb,
+                process_count,
+                live_tabs,
+                frozen_tabs,
+                discarded_tabs,
+                blocked_requests,
+            },
+            now,
+        );
+    }
+
     fn sync_tab_views(&mut self) {
         let rect = self.current_content_rect();
         let can_show = self.content_area_visible();
         let active_id = self.state.active_tab_id().map(str::to_string);
+        let now = crate::core::now_unix();
 
-        // Limpiar WebViews de pestañas eliminadas o dormidas.
+        // Actualizar audio activo antes de evaluar descartes LRU.
+        self.refresh_background_audio_flags();
+
+        // Hacer cumplir límite de pestañas vivas en RAM (LRU, respetando fijadas/audio/form).
+        let evicted = self.state.enforce_live_tab_limit();
+        let mut closed_any = false;
+        for id in &evicted {
+            if let Some(wv) = self.tab_views.remove(id) {
+                win_webview2::close_webview(wv);
+                closed_any = true;
+                self.log_and_push_info(
+                    format!("Límite RAM: pestaña {id} descartada (0 MB). Se recargará al volver."),
+                    now,
+                );
+            }
+        }
+
+        // Cerrar explícitamente WebViews de pestañas eliminadas o descartadas.
         let alive_tabs: HashMap<String, bool> = self
             .state
             .tabs()
             .iter()
             .map(|t| (t.id.clone(), !t.sleeping && is_web_url(&t.url)))
             .collect();
-        self.tab_views
-            .retain(|id, _| alive_tabs.get(id).copied().unwrap_or(false));
+        let stale_ids: Vec<String> = self
+            .tab_views
+            .keys()
+            .filter(|id| !alive_tabs.get(*id).copied().unwrap_or(false))
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            if let Some(wv) = self.tab_views.remove(&id) {
+                win_webview2::close_webview(wv);
+                closed_any = true;
+            }
+        }
 
-        // Asegurar WebView para la pestaña activa si tiene URL web y no está dormida.
+        // Asegurar WebView para la pestaña activa si tiene URL web y no está descartada.
         if let Some(ref aid) = active_id {
             if let Some(tab) = self.state.tab(aid).cloned() {
                 if !tab.sleeping && is_web_url(&tab.url) && !self.tab_views.contains_key(&tab.id) {
-                    let now = crate::core::now_unix();
                     self.create_tab_webview(&tab.id, &tab.url, tab.private, now);
                 }
             }
         }
 
         // Geometría SIN solapamiento en Windows WebView2:
-        // - Cuando se muestra una web: Chrome UI solo ocupa la franja superior (0..top)
-        //   y el WebView de contenido ocupa exactamente el área inferior (top..win_h).
-        // - En Nueva Pestaña / Ajustes / Consola: Chrome UI ocupa toda la ventana.
+        // - Pestaña activa: unfreeze + visible + bounds exactos.
+        // - Pestañas en segundo plano (Congeladas): SetIsVisible(false) + TrySuspend/LOW.
         let showing_web = can_show
             && active_id
                 .as_deref()
@@ -499,18 +589,28 @@ impl BrowserShell {
             for (id, wv) in &self.tab_views {
                 if active_id.as_deref() == Some(id.as_str()) {
                     let _ = wv.set_bounds(rect);
-                    let _ = wv.set_visible(true);
+                    win_webview2::unfreeze_webview(wv);
                 } else {
-                    let _ = wv.set_visible(false);
+                    let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
+                    win_webview2::freeze_webview(wv, playing);
                 }
             }
         } else {
-            for wv in self.tab_views.values() {
-                let _ = wv.set_visible(false);
+            for (id, wv) in &self.tab_views {
+                let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
+                win_webview2::freeze_webview(wv, playing);
             }
             let _ = self
                 .chrome_webview
                 .set_bounds(full_rect(self.win_size.0, self.win_size.1));
+        }
+
+        if closed_any {
+            let _ = self.trim_all_working_sets();
+        }
+        if !evicted.is_empty() {
+            let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+            self.push_event(&snap, now);
         }
     }
 
@@ -663,6 +763,14 @@ impl BrowserShell {
 
         match self.host.build_child(builder) {
             Ok(wv) => {
+                // Bloqueo nativo en capa de red (WebResourceRequested) antes de descargar trackers/ads.
+                if self.builtin_shield || !self.safe_mode {
+                    let _ = win_webview2::attach_network_blocker(
+                        &wv,
+                        Arc::clone(&self.rules),
+                        Arc::clone(&self.blocked_requests),
+                    );
+                }
                 self.tab_views.insert(tab_id.to_string(), wv);
             }
             Err(err) => {
@@ -675,7 +783,9 @@ impl BrowserShell {
 
     fn navigate_tab_webview(&mut self, tab_id: &str, url: &str, now: u64) {
         if !is_web_url(url) {
-            self.tab_views.remove(tab_id);
+            if let Some(wv) = self.tab_views.remove(tab_id) {
+                win_webview2::close_webview(wv);
+            }
             self.sync_tab_views();
             return;
         }
@@ -814,6 +924,13 @@ impl BrowserShell {
                     if self.zoom_percent != 100 {
                         self.apply_zoom_to_tab(&tab_id);
                     }
+                    if let Some(scroll_y) = self.state.tab(&tab_id).map(|t| t.scroll_y).filter(|&y| y > 0) {
+                        if let Some(wv) = self.tab_views.get(&tab_id) {
+                            let _ = wv.evaluate_script(&format!(
+                                "try{{window.scrollTo(0,{scroll_y});}}catch(_){{}}"
+                            ));
+                        }
+                    }
                 }
                 let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                 self.push_event(&snap, now);
@@ -841,6 +958,7 @@ impl BrowserShell {
                 self.sync_window_title();
             }
             ContentNavEvent::Blocked { host, rule } => {
+                self.blocked_requests.fetch_add(1, Ordering::Relaxed);
                 self.log_and_push_warn(
                     format!("Escudo nativo bloqueó {host} («{rule}»)"),
                     now,
@@ -850,7 +968,10 @@ impl BrowserShell {
     }
 
     fn shutdown_cleanly(&mut self) {
-        self.tab_views.clear();
+        let views: Vec<WebView> = self.tab_views.drain().map(|(_, wv)| wv).collect();
+        for wv in views {
+            win_webview2::close_webview(wv);
+        }
         self.vault.lock();
         save_clean_exit(&self.data_dir, &self.crash_state);
         if let Some(rt) = self.runtime.take() {
@@ -901,12 +1022,34 @@ impl BrowserShell {
                 self.log_and_push_info(format!("[SDK:{prefix}] {clean}"), now);
             }
             ContentSdkMessage::SdkShieldBlocked { host, rule } => {
+                self.blocked_requests.fetch_add(1, Ordering::Relaxed);
                 let clean_host: String = host.chars().take(120).collect();
                 let clean_rule: String = rule.chars().take(120).collect();
                 self.log_and_push_warn(
                     format!("Escudo JS bloqueó {clean_host} («{clean_rule}»)"),
                     now,
                 );
+            }
+            ContentSdkMessage::SdkOpenBackground { url } => {
+                let target = url.trim();
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    let tab = self.state.new_background_tab(target, now);
+                    self.log_and_push_info(
+                        format!(
+                            "Pestaña perezosa en segundo plano: {} ({}) [0 MB]",
+                            tab.id, tab.title
+                        ),
+                        now,
+                    );
+                    let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                    self.push_event(&snap, now);
+                }
+            }
+            ContentSdkMessage::SdkFormDirty { dirty } => {
+                self.state.set_tab_unsaved_form(tab_id, dirty);
+            }
+            ContentSdkMessage::SdkScrollPos { scroll_y } => {
+                self.state.set_tab_scroll_y(tab_id, scroll_y);
             }
             ContentSdkMessage::SdkPageContext {
                 req_id,
@@ -1026,16 +1169,30 @@ impl BrowserShell {
     }
 
     fn handle_sleep_tick(&mut self, now: u64) {
+        self.refresh_background_audio_flags();
         let slept = self.state.sleep_inactive(now);
         if slept.is_empty() {
             return;
         }
+        let mut closed_any = false;
         for tab_id in &slept {
-            self.tab_views.remove(tab_id);
+            if let Some(wv) = self.tab_views.remove(tab_id) {
+                win_webview2::close_webview(wv);
+                closed_any = true;
+            }
             self.log_and_push_info(
-                format!("Tab Sleeping: pestaña {tab_id} suspendida para liberar RAM."),
+                format!("Descarte real (0 MB): pestaña {tab_id} descargada tras inactividad."),
                 now,
             );
+        }
+        if closed_any {
+            let trimmed = self.trim_all_working_sets();
+            if trimmed > 0 {
+                self.log_and_push_info(
+                    format!("Working Set recortado en {trimmed} proceso(s)."),
+                    now,
+                );
+            }
         }
         let snap = ipc::snapshot_event(&self.state, self.safe_mode);
         self.push_event(&snap, now);
@@ -1063,7 +1220,9 @@ impl BrowserShell {
 
     fn effective_base_rules(&self) -> RulesEngine {
         if self.builtin_shield {
-            self.base_rules.extended_with(&builtin_shield_rules())
+            let mut extra = builtin_shield_rules();
+            extra.extend(load_blocklist_file(&self.data_dir));
+            self.base_rules.extended_with(&extra)
         } else {
             self.base_rules.clone()
         }
@@ -1087,9 +1246,10 @@ impl BrowserShell {
         let eco_gpu = self.gpu_mode != "normal";
         let cfg_json = serde_json::to_string(&serde_json::json!({
             "eco_gpu": eco_gpu,
+            "youtube_h264": self.youtube_h264,
             "rules": patterns,
         }))
-        .unwrap_or_else(|_| "{\"eco_gpu\":true,\"rules\":[]}".to_string());
+        .unwrap_or_else(|_| "{\"eco_gpu\":true,\"youtube_h264\":true,\"rules\":[]}".to_string());
         format!("window.__MILLM_BOOT_CFG = {cfg_json};\n{PAGE_SDK}")
     }
 
@@ -1153,6 +1313,8 @@ impl BrowserShell {
             gpu_mode: self.gpu_mode.clone(),
             network_mode: self.network_mode.clone(),
             builtin_shield: self.builtin_shield,
+            youtube_h264: self.youtube_h264,
+            max_live_tabs: self.state.max_live_tabs,
             restart_needed: self.gpu_mode != self.startup_gpu_mode,
         }
     }
@@ -1426,6 +1588,49 @@ impl BrowserShell {
                     let _ = wv.evaluate_script(&js);
                 }
             }
+            UiMessage::NewBackgroundTab { url } => {
+                let target = ipc::normalize_navigation_with_engine(&url, self.state.search_engine())
+                    .unwrap_or_else(|| crate::core::app_state::NEW_TAB_URL.to_string());
+                let tab = self.state.new_background_tab(target, now);
+                self.log_and_push_info(
+                    format!("Pestaña perezosa creada: {} ({}) [0 MB]", tab.id, tab.title),
+                    now,
+                );
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+            }
+            UiMessage::TogglePinTab { tab_id } => {
+                if let Some(pinned) = self.state.toggle_pin(&tab_id) {
+                    self.log_and_push_info(
+                        format!(
+                            "Pestaña {tab_id} {}",
+                            if pinned { "fijada (protegida contra descarte)." } else { "desfijada." }
+                        ),
+                        now,
+                    );
+                    let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                    self.push_event(&snap, now);
+                }
+            }
+            UiMessage::SetMaxLiveTabs { limit } => {
+                let clamped = limit.clamp(1, 12);
+                self.state.max_live_tabs = clamped;
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.set_setting("max_live_tabs", &clamped.to_string());
+                }
+                self.sync_tab_views();
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+                self.emit_memory_stats(now);
+            }
+            UiMessage::TrimMemoryNow => {
+                let trimmed = self.trim_all_working_sets();
+                self.log_and_push_info(
+                    format!("Recorte manual de Working Set completado ({trimmed} proceso(s))."),
+                    now,
+                );
+                self.emit_memory_stats(now);
+            }
             UiMessage::GetPerfSettings => {
                 let settings = self.perf_settings_view();
                 self.push_event(&CoreEvent::PerfSettings { settings }, now);
@@ -1434,14 +1639,21 @@ impl BrowserShell {
                 gpu_mode,
                 network_mode,
                 builtin_shield,
+                youtube_h264,
+                max_live_tabs,
             } => {
                 let next_gpu = normalize_gpu_mode(&gpu_mode).to_string();
                 let next_net = normalize_network_mode(&network_mode).to_string();
                 let net_changed = self.network_mode != next_net;
                 let shield_changed = self.builtin_shield != builtin_shield;
+                let h264_changed = self.youtube_h264 != youtube_h264;
                 self.gpu_mode = next_gpu;
                 self.network_mode = next_net;
                 self.builtin_shield = builtin_shield;
+                self.youtube_h264 = youtube_h264;
+                if let Some(limit) = max_live_tabs {
+                    self.state.max_live_tabs = limit.clamp(1, 12);
+                }
                 if let Some(db) = self.db.as_ref() {
                     let _ = db.set_setting("gpu_mode", &self.gpu_mode);
                     let _ = db.set_setting("network_mode", &self.network_mode);
@@ -1449,13 +1661,26 @@ impl BrowserShell {
                         "builtin_shield",
                         if self.builtin_shield { "1" } else { "0" },
                     );
+                    let _ = db.set_setting(
+                        "youtube_h264",
+                        if self.youtube_h264 { "1" } else { "0" },
+                    );
+                    let _ = db.set_setting(
+                        "max_live_tabs",
+                        &self.state.max_live_tabs.to_string(),
+                    );
                 }
                 let total_rules = self.recompose_proxy_rules();
                 if self.network_mode == "proxy" {
                     self.ensure_proxy_started(now);
                 }
-                if net_changed || shield_changed {
-                    self.tab_views.clear();
+                if net_changed || shield_changed || h264_changed {
+                    let old_views: Vec<WebView> = self.tab_views.drain().map(|(_, wv)| wv).collect();
+                    for wv in old_views {
+                        win_webview2::close_webview(wv);
+                    }
+                    self.sync_tab_views();
+                } else {
                     self.sync_tab_views();
                 }
                 let settings = self.perf_settings_view();
@@ -1467,10 +1692,13 @@ impl BrowserShell {
                     },
                     now,
                 );
+                let snap = ipc::snapshot_event(&self.state, self.safe_mode);
+                self.push_event(&snap, now);
+                self.emit_memory_stats(now);
                 self.log_and_push_info(
                     format!(
-                        "Rendimiento actualizado · GPU={} · Red={} · Escudo={} ({total_rules} reglas)",
-                        self.gpu_mode, self.network_mode, self.builtin_shield
+                        "Rendimiento actualizado · GPU={} · Red={} · Escudo={} ({total_rules} reglas) · H264={} · Máx vivas={}",
+                        self.gpu_mode, self.network_mode, self.builtin_shield, self.youtube_h264, self.state.max_live_tabs
                     ),
                     now,
                 );
@@ -2475,14 +2703,22 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         .flatten()
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
+    let youtube_h264 = db
+        .get_setting("youtube_h264")
+        .ok()
+        .flatten()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
 
-    // --- Reglas base + Escudo integrado + Motor de módulos (Fase 3) ---
+    // --- Reglas base + Escudo integrado (assets/blocklist.txt) + blocklist de usuario + Módulos ---
     let (base_rules, rules_err) = RulesEngine::load(&data_dir);
     if let Some(err) = rules_err {
         console.warn(err, now);
     }
     let effective_base = if builtin_shield {
-        base_rules.extended_with(&builtin_shield_rules())
+        let mut extra = builtin_shield_rules();
+        extra.extend(load_blocklist_file(&data_dir));
+        base_rules.extended_with(&extra)
     } else {
         base_rules.clone()
     };
@@ -2676,7 +2912,10 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         gpu_mode,
         network_mode,
         builtin_shield,
+        youtube_h264,
         zoom_percent: 100,
+        blocked_requests: Arc::new(AtomicU64::new(0)),
+        was_minimized: false,
         base_rules,
         rules,
         proxy_addr,
@@ -2701,19 +2940,29 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
 
     // Si vino una URL por CLI, cargar su WebView hijo desde el arranque.
     shell.sync_tab_views();
+    shell.emit_memory_stats(now);
 
     let mut next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
+    let mut next_mem_check = Instant::now() + MEMORY_POLL_INTERVAL;
 
     // `run` no retorna: el bucle termina con ControlFlow::Exit al cerrar la ventana.
     event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(next_sleep_check);
+        let next_wake = next_sleep_check.min(next_mem_check);
+        *control_flow = ControlFlow::WaitUntil(next_wake);
 
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                let now_inst = Instant::now();
                 let now = crate::core::now_unix();
-                shell.handle_sleep_tick(now);
-                next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
-                *control_flow = ControlFlow::WaitUntil(next_sleep_check);
+                if now_inst >= next_sleep_check {
+                    shell.handle_sleep_tick(now);
+                    next_sleep_check = now_inst + SLEEP_CHECK_INTERVAL;
+                }
+                if now_inst >= next_mem_check {
+                    shell.emit_memory_stats(now);
+                    next_mem_check = now_inst + MEMORY_POLL_INTERVAL;
+                }
+                *control_flow = ControlFlow::WaitUntil(next_sleep_check.min(next_mem_check));
             }
             Event::UserEvent(UserEvent::ChromeIpc) => {
                 while let Ok(raw) = chrome_ipc_rx.try_recv() {
@@ -2767,10 +3016,31 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 event: WindowEvent::Resized(new_size),
                 ..
             } => {
-                let (w, h) = shell
-                    .host
-                    .logical_from_physical(new_size.width, new_size.height);
-                shell.resize_all(w, h);
+                let minimized = new_size.width == 0
+                    || new_size.height == 0
+                    || shell.host.window.is_minimized();
+                if minimized {
+                    if !shell.was_minimized {
+                        shell.was_minimized = true;
+                        let now = crate::core::now_unix();
+                        let trimmed = shell.trim_all_working_sets();
+                        if trimmed > 0 {
+                            shell.log_and_push_info(
+                                format!(
+                                    "Ventana minimizada: Working Set recortado en {trimmed} proceso(s)."
+                                ),
+                                now,
+                            );
+                        }
+                        shell.emit_memory_stats(now);
+                    }
+                } else {
+                    shell.was_minimized = false;
+                    let (w, h) = shell
+                        .host
+                        .logical_from_physical(new_size.width, new_size.height);
+                    shell.resize_all(w, h);
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::ScaleFactorChanged { .. },
@@ -2804,7 +3074,11 @@ mod tests {
         assert_eq!(normalize_network_mode("direct"), "direct");
 
         let eco = webview2_args_for_mode("eco");
+        assert!(eco.contains("--process-per-site"));
         assert!(eco.contains("--renderer-process-limit=3"));
+        assert!(eco.contains("--disk-cache-size=52428800"));
+        assert!(eco.contains("--js-flags=--max-old-space-size=256"));
+        assert!(eco.contains("--disable-gpu-shader-disk-cache"));
         assert!(eco.contains("--enable-quic"));
         assert!(!eco.contains("--disable-gpu "));
 

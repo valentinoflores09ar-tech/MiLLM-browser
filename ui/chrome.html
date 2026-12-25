@@ -63,8 +63,9 @@
         <span id="privatePill" class="pill hidden" title="Las nuevas pestañas se abren en modo privado">Privado</span>
         <button id="btnShield" class="shield-btn" type="button" title="Escudo Nativo QUIC activo (clic para ver consola)" aria-label="Estado del escudo de red">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3.3-2.1 5.6-5 6.4-2.9-.8-5-3.1-5-6.4v-4l5-2z"/></svg>
-          <span id="shieldCount">26</span>
+          <span id="shieldCount">60</span>
         </button>
+        <button id="btnRamMeter" class="ram-btn" type="button" title="Consumo real total (Rust + WebView2) · clic para recortar RAM" aria-label="Consumo real de memoria RAM">RAM -- MB</button>
         <button id="btnConsole" class="icon-btn" type="button" title="Consola interna (Ctrl+`)" aria-label="Consola interna">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="2"/><path d="M5 6.2L7 8l-2 1.8M8.5 10h2.5"/></svg>
         </button>
@@ -236,7 +237,7 @@
               <span>Perfil de GPU y Procesos</span>
               <select id="gpuModeSelect">
                 <option value="eco" selected>Eco 4 GB · H.264 Hardware + máx. 3 procesos (Recomendado)</option>
-                <option value="software">Ahorro Extremo · 0% GPU (Renderizado solo por CPU)</option>
+                <option value="software">Ahorro Extremo · Sin GPU (mueve video a CPU — puede subir CPU al 100%)</option>
                 <option value="normal">Normal · Sin límite de procesos (PCs de 8+ GB RAM)</option>
               </select>
             </label>
@@ -258,10 +259,24 @@
                 <option value="1800">30 minutos</option>
               </select>
             </label>
+            <label class="field">
+              <span>Límite de pestañas vivas en RAM (LRU)</span>
+              <select id="maxLiveTabsSelect">
+                <option value="2">2 pestañas (mínimo RAM)</option>
+                <option value="3" selected>3 pestañas (recomendado 4 GB)</option>
+                <option value="4">4 pestañas</option>
+                <option value="6">6 pestañas</option>
+                <option value="8">8 pestañas</option>
+              </select>
+            </label>
           </div>
           <label class="inline-check">
             <input id="chkBuiltinShield" type="checkbox" checked />
-            <span>Escudo Anti-Ads y Trackers integrado (bloquea 26 redes publicitarias sin frenar YouTube ni GitHub)</span>
+            <span>Escudo Anti-Ads y Trackers en capa de red (bloquea 60+ redes publicitarias antes de descargar)</span>
+          </label>
+          <label class="inline-check">
+            <input id="chkYoutubeH264" type="checkbox" checked />
+            <span>Priorizar H.264 en YouTube (bloquea VP9/AV1 y desactiva #cinematics para aliviar CPU)</span>
           </label>
         </div>
 

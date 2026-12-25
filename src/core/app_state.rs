@@ -3,8 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Segundos por defecto antes de dormir una pestaña inactiva (2 min: perfil Eco 4 GB RAM).
+/// Segundos por defecto antes de descartar una pestaña inactiva (2 min: perfil Eco 4 GB RAM).
 pub const DEFAULT_SLEEP_AFTER_SECS: u64 = 120;
+/// Límite por defecto de pestañas web vivas simultáneas en RAM (Activa + Congeladas).
+pub const DEFAULT_MAX_LIVE_TABS: usize = 3;
 const MAX_CLOSED_TABS: usize = 15;
 
 pub const NEW_TAB_URL: &str = "millm://newtab";
@@ -21,12 +23,29 @@ pub fn normalize_search_engine(raw: &str) -> &'static str {
     }
 }
 
+/// Ciclo de vida de pestañas en 3 estados (estilo LiteBrowser):
+/// - `Active`: visible y en primer plano.
+/// - `Frozen`: oculta (`put_IsVisible(FALSE)`) y en bajo consumo / suspendida.
+/// - `Discarded`: WebView2 destruido (`Close()`, 0 MB RAM); conserva metadatos para restaurar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabLifecycle {
+    Active,
+    Frozen,
+    Discarded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Tab {
     pub id: String,
     pub url: String,
     pub title: String,
     pub sleeping: bool,
+    pub lifecycle: TabLifecycle,
+    pub pinned: bool,
+    pub has_audio: bool,
+    pub has_unsaved_form: bool,
+    pub scroll_y: u32,
     pub private: bool,
     pub last_active_unix: u64,
 }
@@ -38,6 +57,10 @@ pub struct TabView {
     pub url: String,
     pub title: String,
     pub sleeping: bool,
+    pub lifecycle: TabLifecycle,
+    pub pinned: bool,
+    pub has_audio: bool,
+    pub has_unsaved_form: bool,
     pub private: bool,
 }
 
@@ -48,9 +71,22 @@ impl From<&Tab> for TabView {
             url: tab.url.clone(),
             title: tab.title.clone(),
             sleeping: tab.sleeping,
+            lifecycle: tab.lifecycle,
+            pinned: tab.pinned,
+            has_audio: tab.has_audio,
+            has_unsaved_form: tab.has_unsaved_form,
             private: tab.private,
         }
     }
+}
+
+fn is_discard_eligible(tab: &Tab, active_id: Option<&str>) -> bool {
+    active_id != Some(tab.id.as_str())
+        && tab.lifecycle != TabLifecycle::Discarded
+        && tab.url != NEW_TAB_URL
+        && !tab.pinned
+        && !tab.has_audio
+        && !tab.has_unsaved_form
 }
 
 #[derive(Debug, Clone)]
@@ -60,8 +96,10 @@ pub struct AppState {
     active_tab: Option<String>,
     private_mode: bool,
     next_tab_number: u64,
-    /// Segundos de inactividad tras los cuales una pestaña no activa se duerme.
+    /// Segundos de inactividad tras los cuales una pestaña no activa se descarta (0 MB).
     pub sleep_after_secs: u64,
+    /// Límite de pestañas web vivas simultáneas en RAM (Activa + Congeladas).
+    pub max_live_tabs: usize,
     /// Motor de búsqueda predeterminado (`google`, `duckduckgo`, `bing`, `youtube`, `github`, `wikipedia`).
     pub search_engine: String,
 }
@@ -81,6 +119,7 @@ impl AppState {
             private_mode: false,
             next_tab_number: 0,
             sleep_after_secs: DEFAULT_SLEEP_AFTER_SECS,
+            max_live_tabs: DEFAULT_MAX_LIVE_TABS,
             search_engine: DEFAULT_SEARCH_ENGINE.to_string(),
         }
     }
@@ -126,8 +165,19 @@ impl AppState {
         format!("tab-{}", self.next_tab_number)
     }
 
-    /// Crea una pestaña, la marca como activa y la devuelve.
+    fn freeze_current_active(&mut self) {
+        if let Some(prev_id) = self.active_tab.clone() {
+            if let Some(prev) = self.tabs.iter_mut().find(|t| t.id == prev_id) {
+                if prev.lifecycle == TabLifecycle::Active && prev.url != NEW_TAB_URL {
+                    prev.lifecycle = TabLifecycle::Frozen;
+                }
+            }
+        }
+    }
+
+    /// Crea una pestaña, congela la anterior, la marca como activa y la devuelve.
     pub fn new_tab(&mut self, url: impl Into<String>, now: u64) -> Tab {
+        self.freeze_current_active();
         let raw = url.into();
         let url = if raw.trim().is_empty() {
             NEW_TAB_URL.to_string()
@@ -140,11 +190,52 @@ impl AppState {
             url,
             title: "Nueva pestaña".to_string(),
             sleeping: false,
+            lifecycle: TabLifecycle::Active,
+            pinned: false,
+            has_audio: false,
+            has_unsaved_form: false,
+            scroll_y: 0,
             private: self.private_mode,
             last_active_unix: now,
         };
         self.tabs.push(tab.clone());
         self.active_tab = Some(id);
+        tab
+    }
+
+    /// Crea una pestaña perezosa en segundo plano (estado `Discarded`, 0 MB de WebView2)
+    /// sin cambiar la pestaña activa actual.
+    pub fn new_background_tab(&mut self, url: impl Into<String>, now: u64) -> Tab {
+        let raw = url.into();
+        let url = if raw.trim().is_empty() {
+            NEW_TAB_URL.to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        let id = self.next_id();
+        let title = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(&url)
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("En segundo plano")
+            .to_string();
+        let tab = Tab {
+            id,
+            url,
+            title,
+            sleeping: true,
+            lifecycle: TabLifecycle::Discarded,
+            pinned: false,
+            has_audio: false,
+            has_unsaved_form: false,
+            scroll_y: 0,
+            private: self.private_mode,
+            last_active_unix: now,
+        };
+        self.tabs.push(tab.clone());
         tab
     }
 
@@ -169,6 +260,7 @@ impl AppState {
                 let idx = pos.min(self.tabs.len() - 1);
                 let neighbour = &mut self.tabs[idx];
                 neighbour.sleeping = false;
+                neighbour.lifecycle = TabLifecycle::Active;
                 neighbour.last_active_unix = now;
                 self.active_tab = Some(neighbour.id.clone());
             }
@@ -190,15 +282,46 @@ impl AppState {
         Some(tab)
     }
 
-    /// Activa una pestaña existente y la despierta si estaba dormida.
+    /// Activa una pestaña existente, congela la anterior y despierta la destino.
     pub fn activate(&mut self, id: &str, now: u64) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        if self.active_tab.as_deref() != Some(id) {
+            self.freeze_current_active();
+        }
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
         tab.sleeping = false;
+        tab.lifecycle = TabLifecycle::Active;
         tab.last_active_unix = now;
         self.active_tab = Some(id.to_string());
         true
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) -> Option<bool> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        tab.pinned = !tab.pinned;
+        Some(tab.pinned)
+    }
+
+    pub fn set_tab_audio(&mut self, id: &str, playing: bool) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.has_audio = playing;
+        }
+    }
+
+    pub fn set_tab_unsaved_form(&mut self, id: &str, dirty: bool) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.has_unsaved_form = dirty;
+        }
+    }
+
+    pub fn set_tab_scroll_y(&mut self, id: &str, scroll_y: u32) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.scroll_y = scroll_y;
+        }
     }
 
     /// Actualiza URL (y opcionalmente título) de una pestaña.
@@ -206,6 +329,10 @@ impl AppState {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
+        if tab.url != url {
+            tab.has_unsaved_form = false;
+            tab.scroll_y = 0;
+        }
         tab.url = url.to_string();
         if let Some(t) = title {
             if !t.trim().is_empty() {
@@ -228,50 +355,113 @@ impl AppState {
         true
     }
 
-    /// Duerme una pestaña inactiva (no permite dormir la pestaña activa ni una ya dormida).
+    /// Descarta manualmente una pestaña inactiva (no permite descartar la activa ni protegidas).
     pub fn sleep_tab(&mut self, id: &str) -> bool {
-        if self.active_tab.as_deref() == Some(id) {
-            return false;
-        }
+        let active = self.active_tab.clone();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
-        if tab.sleeping || tab.url == NEW_TAB_URL {
+        if !is_discard_eligible(tab, active.as_deref()) {
             return false;
         }
         tab.sleeping = true;
+        tab.lifecycle = TabLifecycle::Discarded;
         true
     }
 
-    /// Despierta una pestaña dormida y la marca como recién usada.
+    /// Despierta una pestaña descartada y la deja congelada/lista con marca reciente.
     pub fn wake_tab(&mut self, id: &str, now: u64) -> bool {
+        let active = self.active_tab.as_deref() == Some(id);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
-        if !tab.sleeping {
+        if tab.lifecycle != TabLifecycle::Discarded && !tab.sleeping {
             return false;
         }
         tab.sleeping = false;
+        tab.lifecycle = if active {
+            TabLifecycle::Active
+        } else {
+            TabLifecycle::Frozen
+        };
         tab.last_active_unix = now;
         true
     }
 
-    /// Duerme todas las pestañas no activas que superaron el umbral de
-    /// inactividad. Devuelve los IDs de las pestañas que pasaron a dormir.
+    /// Descarta todas las pestañas elegibles no activas que superaron el umbral de
+    /// inactividad (respeta fijadas, audio activo y formularios sin enviar).
     pub fn sleep_inactive(&mut self, now: u64) -> Vec<String> {
         let active = self.active_tab.clone();
         let threshold = self.sleep_after_secs;
         let mut slept = Vec::new();
         for tab in &mut self.tabs {
-            if Some(&tab.id) == active.as_ref() || tab.sleeping || tab.url == NEW_TAB_URL {
+            if !is_discard_eligible(tab, active.as_deref()) {
                 continue;
             }
             if now.saturating_sub(tab.last_active_unix) >= threshold {
                 tab.sleeping = true;
+                tab.lifecycle = TabLifecycle::Discarded;
                 slept.push(tab.id.clone());
             }
         }
         slept
+    }
+
+    /// Hace cumplir el límite `max_live_tabs` descartando las pestañas inactivas más
+    /// antiguas (LRU) que no estén fijadas, ni reproduciendo audio, ni con formularios sucios.
+    pub fn enforce_live_tab_limit(&mut self) -> Vec<String> {
+        let limit = self.max_live_tabs.max(1);
+        let active = self.active_tab.clone();
+        let mut evicted = Vec::new();
+        loop {
+            let live_count = self
+                .tabs
+                .iter()
+                .filter(|t| t.lifecycle != TabLifecycle::Discarded && t.url != NEW_TAB_URL)
+                .count();
+            if live_count <= limit {
+                break;
+            }
+            let oldest_idx = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| is_discard_eligible(t, active.as_deref()))
+                .min_by_key(|(_, t)| t.last_active_unix)
+                .map(|(i, _)| i);
+            let Some(idx) = oldest_idx else {
+                break;
+            };
+            let tab = &mut self.tabs[idx];
+            tab.sleeping = true;
+            tab.lifecycle = TabLifecycle::Discarded;
+            evicted.push(tab.id.clone());
+        }
+        evicted
+    }
+
+    /// Devuelve `(vivas, congeladas, descartadas)` sobre todas las pestañas.
+    pub fn lifecycle_counts(&self) -> (usize, usize, usize) {
+        let mut live = 0;
+        let mut frozen = 0;
+        let mut discarded = 0;
+        for t in &self.tabs {
+            match t.lifecycle {
+                TabLifecycle::Active => {
+                    if t.url != NEW_TAB_URL {
+                        live += 1;
+                    }
+                }
+                TabLifecycle::Frozen => {
+                    if t.url != NEW_TAB_URL {
+                        live += 1;
+                        frozen += 1;
+                    }
+                }
+                TabLifecycle::Discarded => discarded += 1,
+            }
+        }
+        (live, frozen, discarded)
     }
 
     /// Alterna el modo privado para las próximas pestañas. Devuelve el nuevo estado.
@@ -359,5 +549,43 @@ mod tests {
         assert_eq!(reopened.title, "GitHub");
         assert!(!reopened.private);
         assert!(st.reopen_last_closed(16).is_none());
+    }
+
+    #[test]
+    fn ciclo_vida_3_estados_lazy_lru_y_excepciones() {
+        let mut st = AppState::new();
+        st.max_live_tabs = 2;
+        st.sleep_after_secs = 120;
+
+        let t1 = st.new_tab("https://uno.test", 10);
+        assert_eq!(st.tab(&t1.id).unwrap().lifecycle, TabLifecycle::Active);
+
+        // Lazy tab: arranca descartada (0 MB) y no roba el foco.
+        let bg = st.new_background_tab("https://lazy.test", 11);
+        assert_eq!(st.tab(&bg.id).unwrap().lifecycle, TabLifecycle::Discarded);
+        assert!(st.tab(&bg.id).unwrap().sleeping);
+        assert_eq!(st.active_tab_id(), Some(t1.id.as_str()));
+
+        // Abrir t2 congela t1.
+        let t2 = st.new_tab("https://dos.test", 20);
+        assert_eq!(st.tab(&t1.id).unwrap().lifecycle, TabLifecycle::Frozen);
+        assert_eq!(st.tab(&t2.id).unwrap().lifecycle, TabLifecycle::Active);
+
+        // Abrir t3 supera max_live_tabs=2 -> descarta t1 (LRU).
+        let t3 = st.new_tab("https://tres.test", 30);
+        let evicted = st.enforce_live_tab_limit();
+        assert_eq!(evicted, vec![t1.id.clone()]);
+        assert_eq!(st.tab(&t1.id).unwrap().lifecycle, TabLifecycle::Discarded);
+        assert_eq!(st.tab(&t3.id).unwrap().lifecycle, TabLifecycle::Active);
+
+        // Protecciones obligatorias: pinned, audio y form sucio nunca se descartan.
+        st.toggle_pin(&t2.id);
+        let t4 = st.new_tab("https://cuatro.test", 40);
+        st.set_tab_audio(&t3.id, true);
+        let t5 = st.new_tab("https://cinco.test", 50);
+        st.set_tab_unsaved_form(&t4.id, true);
+        let slept = st.sleep_inactive(500);
+        assert!(slept.is_empty(), "fijada/audio/form no deben descartarse: {slept:?}");
+        assert_eq!(st.active_tab_id(), Some(t5.id.as_str()));
     }
 }
