@@ -61,3 +61,10 @@ bat.bing.com
 omtrdc.net
 chartbeat.com
 parsely.com
+# Telemetría y anuncios de YouTube (preserva youtube.com, googlevideo.com, ytimg.com y youtube-nocookie.com)
+*/pagead/*
+*/ptracking*
+*/pcs/activeview*
+*/api/stats/qoe*
+*/api/stats/atr*
+*play.google.com/log*

@@ -46,8 +46,9 @@ use crate::modules::{self, ModuleHandleCtx, ModuleManager};
 use crate::proxy::rules_engine::{builtin_shield_rules, load_blocklist_file};
 use crate::proxy::{self, ProxyEvent, RulesEngine};
 use crate::sandbox::{self, SandboxRegistry, SandboxRunReport, SandboxVerdict};
+use crate::shell::slint_chrome::{SlintAction, SlintChromeHost};
 use crate::shell::win_webview2;
-use crate::storage::backup;
+use crate::storage::{backup, migration};
 use crate::storage::db::Db;
 use crate::telemetry::{self, TelemetryStatus, DEFAULT_GITHUB_REPO};
 use crate::vault::{QuickAiStore, Vault};
@@ -71,6 +72,7 @@ const MAX_SDK_LOG_CHARS: usize = 500;
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     ChromeIpc,
+    SlintAction,
     ContentIpc,
     ContentNav,
     Proxy,
@@ -206,10 +208,11 @@ pub fn normalize_network_mode(raw: &str) -> &'static str {
 pub fn webview2_args_for_mode(mode: &str) -> &'static str {
     match normalize_gpu_mode(mode) {
         "software" => {
-            "--disable-gpu --disable-gpu-compositing --process-per-site --renderer-process-limit=3 \
-             --disk-cache-size=52428800 --media-cache-size=33554432 \
-             --js-flags=--max-old-space-size=256 --disable-gpu-shader-disk-cache --enable-quic \
-             --disable-background-networking \
+            "--disable-gpu --disable-gpu-compositing --process-per-site --renderer-process-limit=2 \
+             --disk-cache-size=33554432 --media-cache-size=16777216 \
+             --js-flags=\"--max-old-space-size=160 --optimize-for-size\" --disable-gpu-shader-disk-cache --enable-quic \
+             --disable-background-networking --disable-component-update --disable-domain-reliability \
+             --disable-speech-api --no-pings --disable-sync \
              --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
         }
@@ -218,10 +221,11 @@ pub fn webview2_args_for_mode(mode: &str) -> &'static str {
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter"
         }
         _ => {
-            "--process-per-site --renderer-process-limit=3 --disk-cache-size=52428800 \
-             --media-cache-size=33554432 --js-flags=--max-old-space-size=256 \
+            "--process-per-site --renderer-process-limit=2 --disk-cache-size=33554432 \
+             --media-cache-size=16777216 --js-flags=\"--max-old-space-size=160 --optimize-for-size\" \
              --disable-gpu-shader-disk-cache --enable-quic --enable-zero-copy \
-             --disable-background-networking \
+             --disable-background-networking --disable-component-update --disable-domain-reliability \
+             --disable-speech-api --no-pings --disable-sync \
              --enable-features=UseEcoQoSForBackgroundProcess,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes \
              --disable-features=msEdgeSidebarV2,msHub,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,CalculateNativeWinOcclusion"
         }
@@ -260,13 +264,6 @@ fn is_history_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-fn full_rect(w: f64, h: f64) -> Rect {
-    Rect {
-        position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
-    }
-}
-
 fn content_rect(win_w: f64, win_h: f64, layout: &ChromeLayout) -> Rect {
     let top = layout.top.clamp(0.0, win_h);
     let bottom = layout.bottom.clamp(0.0, (win_h - top).max(0.0));
@@ -301,26 +298,58 @@ struct WebViewHost {
     window: Window,
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
+    #[cfg(target_os = "linux")]
+    slint_area: gtk::DrawingArea,
+    #[cfg(target_os = "linux")]
+    slint_buf: Arc<std::sync::Mutex<(u32, u32, Vec<u8>)>>,
 }
 
 impl WebViewHost {
     fn new(window: Window) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
-        let fixed = {
-            use gtk::prelude::{BoxExt, WidgetExt};
+        let (fixed, slint_area, slint_buf) = {
+            use gtk::prelude::{BoxExt, FixedExt, WidgetExt};
             use tao::platform::unix::WindowExtUnix;
             let vbox = window
                 .default_vbox()
                 .ok_or_else(|| anyhow::anyhow!("la ventana GTK no expone default_vbox"))?;
             let fixed = gtk::Fixed::new();
+            let slint_area = gtk::DrawingArea::new();
+            let slint_buf = Arc::new(std::sync::Mutex::new((0u32, 0u32, Vec::<u8>::new())));
+            let buf_for_draw = Arc::clone(&slint_buf);
+            slint_area.connect_draw(move |_, cr| {
+                if let Ok(guard) = buf_for_draw.lock() {
+                    let (w, h, ref pixels) = *guard;
+                    if w > 0 && h > 0 && pixels.len() >= (w as usize) * (h as usize) * 4 {
+                        let bytes = pixels.clone();
+                        let stride = (w as i32) * 4;
+                        if let Ok(surface) = gtk::cairo::ImageSurface::create_for_data(
+                            bytes,
+                            gtk::cairo::Format::ARgb32,
+                            w as i32,
+                            h as i32,
+                            stride,
+                        ) {
+                            let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                            let _ = cr.paint();
+                        }
+                    }
+                }
+                gtk::glib::Propagation::Stop
+            });
+            fixed.put(&slint_area, 0, 0);
             fixed.show_all();
             vbox.pack_start(&fixed, true, true, 0);
-            fixed
+            (fixed, slint_area, slint_buf)
         };
         Ok(Self {
             window,
             #[cfg(target_os = "linux")]
             fixed,
+            #[cfg(target_os = "linux")]
+            slint_area,
+            #[cfg(target_os = "linux")]
+            slint_buf,
         })
     }
 
@@ -353,14 +382,19 @@ impl WebViewHost {
 
 struct BrowserShell {
     host: WebViewHost,
-    /// Un único `WebContext` compartido para el Chrome UI + pestañas normales en modo Directo QUIC
-    /// (reduce procesos `msedgewebview2.exe` y elimina el segundo `--type=gpu-process`).
-    profile_ctx: WebContext,
+    /// Contexto WebView2 unificado **perezoso**: inicia en `None` (0 MB WebView2 al arrancar)
+    /// y se crea recién al abrir la primera URL real o un panel avanzado.
+    profile_ctx: Option<WebContext>,
     /// Contextos creados perezosamente (0 MB si el usuario no abre modo privado ni proxy TCP).
     private_ctx: Option<WebContext>,
     proxy_content_ctx: Option<WebContext>,
     proxy_private_ctx: Option<WebContext>,
-    chrome_webview: WebView,
+    /// UI nativa en Slint (`renderer-software`, 0 GPU extra).
+    slint_chrome: SlintChromeHost,
+    /// WebView bajo demanda para Ajustes, IA · Lienzo, Migración/Cookies y Consola.
+    panel_webview: Option<WebView>,
+    pending_panel: Option<(String, Option<String>)>,
+    panel_ipc_tx: mpsc::Sender<String>,
     tab_views: HashMap<String, WebView>,
     layout: ChromeLayout,
     win_size: (f64, f64),
@@ -378,9 +412,11 @@ struct BrowserShell {
     network_mode: String,
     builtin_shield: bool,
     youtube_h264: bool,
+    youtube_lite: bool,
     zoom_percent: u32,
     blocked_requests: Arc<AtomicU64>,
     was_minimized: bool,
+    last_auto_trim_unix: u64,
 
     base_rules: RulesEngine,
     rules: Arc<RwLock<RulesEngine>>,
@@ -408,18 +444,142 @@ struct BrowserShell {
 }
 
 impl BrowserShell {
-    fn push_event(&mut self, event: &CoreEvent, now: u64) {
-        match serde_json::to_string(event) {
-            Ok(json) => {
-                let js = format!("window.__millmRecv && window.__millmRecv({json});");
-                if let Err(err) = self.chrome_webview.evaluate_script(&js) {
-                    self.console
-                        .error(format!("No se pudo evaluar JS en el Chrome: {err}"), now);
+    fn sync_slint_chrome(&mut self) {
+        let panel_open = self.panel_webview.is_some();
+        let active_id = self.state.active_tab_id();
+        let showing_web = !panel_open
+            && active_id.is_some_and(|id| {
+                self.state
+                    .tab(id)
+                    .is_some_and(|t| !t.sleeping && is_web_url(&t.url))
+            });
+        self.slint_chrome
+            .sync_state(&self.state, showing_web, panel_open);
+        self.layout.top = self.slint_chrome.chrome_top_height();
+    }
+
+    fn present_slint(&mut self, force: bool) {
+        let panel_open = self.panel_webview.is_some();
+        let active_id = self.state.active_tab_id();
+        let child_visible = panel_open
+            || active_id.is_some_and(|id| self.tab_views.contains_key(id));
+        let scale = self.host.window.scale_factor().max(0.5);
+        let clip_h = child_visible.then(|| (self.layout.top * scale).ceil().max(1.0) as u32);
+        #[cfg(windows)]
+        self.slint_chrome
+            .render_and_present_win(&self.host.window, clip_h, force);
+        #[cfg(target_os = "linux")]
+        self.slint_chrome.render_and_present_gtk(
+            &self.host.slint_area,
+            &self.host.slint_buf,
+            clip_h,
+            force,
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = (clip_h, force);
+    }
+
+    fn open_panel(&mut self, panel: &str, tab: Option<&str>, now: u64) {
+        let top = self.slint_chrome.chrome_top_height();
+        self.layout.top = top;
+        if self.panel_webview.is_some() {
+            self.push_event(
+                &CoreEvent::OpenPanel {
+                    panel: panel.to_string(),
+                    tab: tab.map(str::to_string),
+                },
+                now,
+            );
+            self.sync_tab_views();
+            return;
+        }
+        self.pending_panel = Some((panel.to_string(), tab.map(str::to_string)));
+        let rect = Rect {
+            position: LogicalPosition::new(0.0, top).into(),
+            size: LogicalSize::new(
+                self.win_size.0.max(1.0),
+                (self.win_size.1 - top).max(1.0),
+            )
+            .into(),
+        };
+        let data_dir = self.data_dir.clone();
+        let ipc_tx = self.panel_ipc_tx.clone();
+        let wake = self.event_proxy.clone();
+        let ctx = self
+            .profile_ctx
+            .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_profile"))));
+        let builder = WebViewBuilder::with_web_context(ctx)
+            .with_html(chrome_html())
+            .with_bounds(rect)
+            .with_visible(true)
+            .with_background_color((9, 11, 16, 255))
+            .with_devtools(cfg!(debug_assertions))
+            .with_clipboard(true)
+            .with_ipc_handler(move |req| {
+                let body = req.body().clone();
+                if ipc_tx.send(body).is_ok() {
+                    let _ = wake.send_event(UserEvent::ChromeIpc);
                 }
+            });
+        match self.host.build_child(builder) {
+            Ok(wv) => {
+                self.panel_webview = Some(wv);
+                self.sync_tab_views();
+                self.emit_memory_stats(now);
             }
             Err(err) => {
-                self.console
-                    .error(format!("No se pudo serializar un evento: {err}"), now);
+                self.pending_panel = None;
+                self.slint_chrome
+                    .show_toast(&format!("No se pudo abrir panel: {err}"), true);
+            }
+        }
+    }
+
+    fn close_panel(&mut self, now: u64) {
+        self.pending_panel = None;
+        if let Some(wv) = self.panel_webview.take() {
+            win_webview2::close_webview(wv);
+            let _ = self.trim_all_working_sets();
+        }
+        self.sync_tab_views();
+        self.emit_memory_stats(now);
+    }
+
+    fn push_event(&mut self, event: &CoreEvent, now: u64) {
+        match event {
+            CoreEvent::StateSnapshot { .. } => self.sync_slint_chrome(),
+            CoreEvent::BookmarksList { items } => {
+                self.slint_chrome.sync_bookmarks(items, !items.is_empty());
+                self.layout.top = self.slint_chrome.chrome_top_height();
+            }
+            CoreEvent::ProxyInfo { rules, .. } => self.slint_chrome.set_shield_count(*rules),
+            CoreEvent::ZoomChanged { percent } => self.slint_chrome.set_zoom_percent(*percent),
+            CoreEvent::Error { message } => self.slint_chrome.show_toast(message, true),
+            CoreEvent::CanvasState { canvas_json } => {
+                if let Some(raw) = canvas_json {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                        if let Some(t) = v.get("brand_title").and_then(|x| x.as_str()) {
+                            self.slint_chrome.set_brand_title(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(ref panel_wv) = self.panel_webview {
+            match serde_json::to_string(event) {
+                Ok(json) => {
+                    let js = format!("window.__millmRecv && window.__millmRecv({json});");
+                    if let Err(err) = panel_wv.evaluate_script(&js) {
+                        self.console
+                            .error(format!("No se pudo evaluar JS en el panel: {err}"), now);
+                    }
+                }
+                Err(err) => {
+                    self.console
+                        .error(format!("No se pudo serializar un evento: {err}"), now);
+                }
             }
         }
     }
@@ -470,11 +630,19 @@ impl BrowserShell {
 
     fn resize_all(&mut self, win_w: f64, win_h: f64) {
         self.win_size = (win_w.max(1.0), win_h.max(1.0));
+        let scale = self.host.window.scale_factor().max(0.5);
+        let phys_w = (self.win_size.0 * scale).round().max(1.0) as u32;
+        let phys_h = (self.win_size.1 * scale).round().max(1.0) as u32;
+        self.slint_chrome.resize(phys_w, phys_h, scale);
         self.sync_tab_views();
+        self.present_slint(true);
     }
 
     fn collect_all_webview_pids(&self) -> Vec<u32> {
-        let mut pids = win_webview2::collect_webview_pids(&self.chrome_webview);
+        let mut pids = Vec::new();
+        if let Some(ref panel_wv) = self.panel_webview {
+            pids.extend(win_webview2::collect_webview_pids(panel_wv));
+        }
         for wv in self.tab_views.values() {
             pids.extend(win_webview2::collect_webview_pids(wv));
         }
@@ -504,9 +672,31 @@ impl BrowserShell {
     fn emit_memory_stats(&mut self, now: u64) {
         self.refresh_background_audio_flags();
         let pids = self.collect_all_webview_pids();
-        let (total_ram_mb, process_count) = win_webview2::measure_total_ram_mb(&pids);
+        let (mut total_ram_mb, process_count) = win_webview2::measure_total_ram_mb(&pids);
+
+        // Presupuesto automático ≤ 200 MB: si se supera 185 MB, descarta la pestaña inactiva
+        // más antigua (respetando fijadas/audio/form) y recorta working set.
+        if total_ram_mb > 185.0 && now.saturating_sub(self.last_auto_trim_unix) >= 20 {
+            self.last_auto_trim_unix = now;
+            let evicted = self.state.enforce_ram_pressure_discard();
+            for id in &evicted {
+                if let Some(wv) = self.tab_views.remove(id) {
+                    win_webview2::close_webview(wv);
+                }
+            }
+            let _ = self.trim_all_working_sets();
+            if !evicted.is_empty() {
+                let updated_pids = self.collect_all_webview_pids();
+                let (re_mb, _) = win_webview2::measure_total_ram_mb(&updated_pids);
+                total_ram_mb = re_mb;
+                self.sync_slint_chrome();
+            }
+        }
+
         let (live_tabs, frozen_tabs, discarded_tabs) = self.state.lifecycle_counts();
         let blocked_requests = self.blocked_requests.load(Ordering::Relaxed);
+        self.slint_chrome
+            .set_ram_stats(total_ram_mb, live_tabs, self.state.max_live_tabs);
         self.push_event(
             &CoreEvent::MemoryStats {
                 total_ram_mb,
@@ -521,8 +711,10 @@ impl BrowserShell {
     }
 
     fn sync_tab_views(&mut self) {
+        self.layout.top = self.slint_chrome.chrome_top_height();
         let rect = self.current_content_rect();
-        let can_show = self.content_area_visible();
+        let panel_open = self.panel_webview.is_some();
+        let can_show = !panel_open && self.content_area_visible();
         let active_id = self.state.active_tab_id().map(str::to_string);
         let now = crate::core::now_unix();
 
@@ -563,48 +755,52 @@ impl BrowserShell {
             }
         }
 
-        // Asegurar WebView para la pestaña activa si tiene URL web y no está descartada.
-        if let Some(ref aid) = active_id {
-            if let Some(tab) = self.state.tab(aid).cloned() {
-                if !tab.sleeping && is_web_url(&tab.url) && !self.tab_views.contains_key(&tab.id) {
-                    self.create_tab_webview(&tab.id, &tab.url, tab.private, now);
+        // Asegurar WebView para la pestaña activa si tiene URL web, no está descartada y no hay panel encima.
+        if !panel_open {
+            if let Some(ref aid) = active_id {
+                if let Some(tab) = self.state.tab(aid).cloned() {
+                    if !tab.sleeping
+                        && is_web_url(&tab.url)
+                        && !self.tab_views.contains_key(&tab.id)
+                    {
+                        self.create_tab_webview(&tab.id, &tab.url, tab.private, now);
+                    }
                 }
             }
         }
 
-        // Geometría SIN solapamiento en Windows WebView2:
-        // - Pestaña activa: unfreeze + visible + bounds exactos.
-        // - Pestañas en segundo plano (Congeladas): SetIsVisible(false) + TrySuspend/LOW.
-        let showing_web = can_show
-            && active_id
-                .as_deref()
-                .is_some_and(|id| self.tab_views.contains_key(id));
-
-        if showing_web {
-            let chrome_h = self.layout.top.clamp(1.0, self.win_size.1.max(1.0));
-            let _ = self.chrome_webview.set_bounds(Rect {
-                position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(self.win_size.0.max(1.0), chrome_h).into(),
-            });
-            for (id, wv) in &self.tab_views {
-                if active_id.as_deref() == Some(id.as_str()) {
-                    let _ = wv.set_bounds(rect);
-                    win_webview2::unfreeze_webview(wv);
-                } else {
-                    let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
-                    win_webview2::freeze_webview(wv, playing);
-                }
-            }
-        } else {
+        // Geometría SIN solapamiento: la barra nativa Slint ocupa 0..layout.top; el panel o pestaña ocupa el resto.
+        if let Some(ref panel_wv) = self.panel_webview {
             for (id, wv) in &self.tab_views {
                 let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
                 win_webview2::freeze_webview(wv, playing);
             }
-            let _ = self
-                .chrome_webview
-                .set_bounds(full_rect(self.win_size.0, self.win_size.1));
+            let _ = panel_wv.set_bounds(rect);
+            let _ = panel_wv.set_visible(true);
+        } else {
+            let showing_web = can_show
+                && active_id
+                    .as_deref()
+                    .is_some_and(|id| self.tab_views.contains_key(id));
+            if showing_web {
+                for (id, wv) in &self.tab_views {
+                    if active_id.as_deref() == Some(id.as_str()) {
+                        let _ = wv.set_bounds(rect);
+                        win_webview2::unfreeze_webview(wv);
+                    } else {
+                        let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
+                        win_webview2::freeze_webview(wv, playing);
+                    }
+                }
+            } else {
+                for (id, wv) in &self.tab_views {
+                    let playing = self.state.tab(id).is_some_and(|t| t.has_audio);
+                    win_webview2::freeze_webview(wv, playing);
+                }
+            }
         }
 
+        self.sync_slint_chrome();
         if closed_any {
             let _ = self.trim_all_working_sets();
         }
@@ -644,7 +840,9 @@ impl BrowserShell {
         let nav_rules_new = Arc::clone(&self.rules);
 
         let ctx: &mut WebContext = match (private, use_proxy) {
-            (false, false) => &mut self.profile_ctx,
+            (false, false) => self
+                .profile_ctx
+                .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_profile")))),
             (true, false) => self
                 .private_ctx
                 .get_or_insert_with(|| WebContext::new(Some(data_dir.join("wv_private")))),
@@ -968,6 +1166,9 @@ impl BrowserShell {
     }
 
     fn shutdown_cleanly(&mut self) {
+        if let Some(panel_wv) = self.panel_webview.take() {
+            win_webview2::close_webview(panel_wv);
+        }
         let views: Vec<WebView> = self.tab_views.drain().map(|(_, wv)| wv).collect();
         for wv in views {
             win_webview2::close_webview(wv);
@@ -1247,9 +1448,13 @@ impl BrowserShell {
         let cfg_json = serde_json::to_string(&serde_json::json!({
             "eco_gpu": eco_gpu,
             "youtube_h264": self.youtube_h264,
+            "youtube_lite": self.youtube_lite,
             "rules": patterns,
         }))
-        .unwrap_or_else(|_| "{\"eco_gpu\":true,\"youtube_h264\":true,\"rules\":[]}".to_string());
+        .unwrap_or_else(|_| {
+            "{\"eco_gpu\":true,\"youtube_h264\":false,\"youtube_lite\":true,\"rules\":[]}"
+                .to_string()
+        });
         format!("window.__MILLM_BOOT_CFG = {cfg_json};\n{PAGE_SDK}")
     }
 
@@ -1314,8 +1519,261 @@ impl BrowserShell {
             network_mode: self.network_mode.clone(),
             builtin_shield: self.builtin_shield,
             youtube_h264: self.youtube_h264,
+            youtube_lite: self.youtube_lite,
             max_live_tabs: self.state.max_live_tabs,
             restart_needed: self.gpu_mode != self.startup_gpu_mode,
+        }
+    }
+
+    fn export_cookies_from_live_webview(&self) -> anyhow::Result<Vec<migration::StoredCookie>> {
+        if let Some(ref panel_wv) = self.panel_webview {
+            return win_webview2::export_all_cookies(panel_wv);
+        }
+        if let Some(wv) = self.tab_views.values().next() {
+            return win_webview2::export_all_cookies(wv);
+        }
+        anyhow::bail!("no hay ningún WebView2 activo para leer cookies");
+    }
+
+    fn import_cookies_into_live_webview(&self, cookies: &[migration::StoredCookie]) -> usize {
+        if let Some(ref panel_wv) = self.panel_webview {
+            return win_webview2::import_cookies(panel_wv, cookies);
+        }
+        if let Some(wv) = self.tab_views.values().next() {
+            return win_webview2::import_cookies(wv, cookies);
+        }
+        0
+    }
+
+    fn handle_slint_action(&mut self, action: SlintAction, now: u64) {
+        match action {
+            SlintAction::ActivateTab(id) => {
+                if self.panel_webview.is_some() {
+                    self.close_panel(now);
+                }
+                if self.state.activate(&id, now) {
+                    self.sync_tab_views();
+                    self.sync_window_title();
+                }
+            }
+            SlintAction::CloseTab(id) => {
+                if self.state.tabs().len() <= 1 && self.state.tab(&id).is_some() {
+                    self.should_exit = true;
+                    return;
+                }
+                if self.state.close_tab(&id, now) {
+                    if let Some(wv) = self.tab_views.remove(&id) {
+                        win_webview2::close_webview(wv);
+                        let _ = self.trim_all_working_sets();
+                    }
+                    self.sync_tab_views();
+                    self.sync_window_title();
+                    self.emit_memory_stats(now);
+                }
+            }
+            SlintAction::CloseActiveTab => {
+                if let Some(aid) = self.state.active_tab_id().map(str::to_string) {
+                    self.handle_slint_action(SlintAction::CloseTab(aid), now);
+                }
+            }
+            SlintAction::TogglePinTab(id) => {
+                if let Some(pinned) = self.state.toggle_pin(&id) {
+                    self.slint_chrome.show_toast(
+                        if pinned {
+                            "Pestaña fijada (protegida contra descarte)"
+                        } else {
+                            "Pestaña desfijada"
+                        },
+                        false,
+                    );
+                    self.sync_slint_chrome();
+                }
+            }
+            SlintAction::NewTab => {
+                if self.panel_webview.is_some() {
+                    self.close_panel(now);
+                }
+                let _ = self.state.new_tab(crate::core::app_state::NEW_TAB_URL, now);
+                self.sync_tab_views();
+                self.sync_window_title();
+                self.slint_chrome.focus_hero();
+            }
+            SlintAction::Navigate(raw) => {
+                if self.panel_webview.is_some() {
+                    self.close_panel(now);
+                }
+                let Some(target) =
+                    ipc::normalize_navigation_with_engine(&raw, self.state.search_engine())
+                else {
+                    return;
+                };
+                if let Some(aid) = self.state.active_tab_id().map(str::to_string) {
+                    self.state.set_url(&aid, &target, None);
+                    self.navigate_tab_webview(&aid, &target, now);
+                } else {
+                    let tab = self.state.new_tab(target.clone(), now);
+                    self.navigate_tab_webview(&tab.id, &target, now);
+                }
+                self.sync_window_title();
+                self.sync_slint_chrome();
+            }
+            SlintAction::Back => {
+                let aid = self.state.active_tab_id().map(str::to_string);
+                self.run_shell_action(aid.as_deref(), &ShellAction::Back, now);
+            }
+            SlintAction::Forward => {
+                let aid = self.state.active_tab_id().map(str::to_string);
+                self.run_shell_action(aid.as_deref(), &ShellAction::Forward, now);
+            }
+            SlintAction::Reload => {
+                let aid = self.state.active_tab_id().map(str::to_string);
+                self.run_shell_action(aid.as_deref(), &ShellAction::Reload, now);
+            }
+            SlintAction::Home => {
+                self.handle_slint_action(
+                    SlintAction::Navigate(crate::core::app_state::NEW_TAB_URL.to_string()),
+                    now,
+                );
+            }
+            SlintAction::CycleEngine => {
+                let order = ["google", "youtube", "duckduckgo", "github", "wikipedia", "bing"];
+                let idx = order
+                    .iter()
+                    .position(|&e| e == self.state.search_engine())
+                    .unwrap_or(0);
+                let next = order[(idx + 1) % order.len()];
+                self.handle_slint_action(SlintAction::SelectEngine(next.to_string()), now);
+            }
+            SlintAction::SelectEngine(engine) => {
+                let norm = self.state.set_search_engine(&engine);
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.set_setting("search_engine", norm);
+                }
+                self.sync_slint_chrome();
+            }
+            SlintAction::ToggleBookmark => {
+                if let Some(tab) = self
+                    .state
+                    .active_tab_id()
+                    .and_then(|id| self.state.tab(id))
+                    .cloned()
+                {
+                    if is_history_url(&tab.url) {
+                        if let Some(db) = self.db.as_ref() {
+                            let already = db.is_bookmarked(&tab.url).unwrap_or(false);
+                            if already {
+                                let _ = db.remove_bookmark(&tab.url);
+                                self.slint_chrome.show_toast("Marcador quitado", false);
+                            } else {
+                                let title = if tab.title.trim().is_empty() {
+                                    tab.url.clone()
+                                } else {
+                                    tab.title.chars().take(120).collect()
+                                };
+                                let _ = db.upsert_bookmark(&tab.url, &title, now as i64);
+                                self.slint_chrome.show_toast("Guardado en marcadores", false);
+                            }
+                        }
+                        let items = self.bookmarks_snapshot();
+                        self.slint_chrome.sync_bookmarks(&items, !items.is_empty());
+                        self.sync_tab_views();
+                    } else {
+                        self.slint_chrome
+                            .show_toast("Abrí una página web para guardarla", false);
+                    }
+                }
+            }
+            SlintAction::RemoveBookmark(url) => {
+                if let Some(db) = self.db.as_ref() {
+                    let _ = db.remove_bookmark(&url);
+                }
+                let items = self.bookmarks_snapshot();
+                self.slint_chrome.sync_bookmarks(&items, !items.is_empty());
+                self.sync_tab_views();
+            }
+            SlintAction::TogglePrivate => {
+                let on = self.state.toggle_private();
+                self.slint_chrome.show_toast(
+                    if on {
+                        "Modo privado activado para nuevas pestañas"
+                    } else {
+                        "Modo privado desactivado"
+                    },
+                    false,
+                );
+                self.sync_slint_chrome();
+            }
+            SlintAction::ToggleYoutubeCine => {
+                let Some(tab) = self
+                    .state
+                    .active_tab_id()
+                    .and_then(|id| self.state.tab(id))
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(next_url) = crate::core::app_state::toggle_youtube_cine_url(&tab.url) {
+                    let entering_cine = crate::core::app_state::is_youtube_cine_url(&next_url);
+                    self.state.set_url(&tab.id, &next_url, None);
+                    if let Some(wv) = self.tab_views.remove(&tab.id) {
+                        win_webview2::close_webview(wv);
+                    }
+                    self.navigate_tab_webview(&tab.id, &next_url, now);
+                    let _ = self.trim_all_working_sets();
+                    self.slint_chrome.show_toast(
+                        if entering_cine {
+                            "Modo Cine 200M activado (video aislado, máxima calidad)"
+                        } else {
+                            "Volviendo a YouTube normal"
+                        },
+                        false,
+                    );
+                    self.sync_slint_chrome();
+                    self.emit_memory_stats(now);
+                }
+            }
+            SlintAction::TrimMemory => {
+                let trimmed = self.trim_all_working_sets();
+                self.slint_chrome.show_toast(
+                    &format!("RAM recortada ({trimmed} proceso/s)"),
+                    false,
+                );
+                self.emit_memory_stats(now);
+            }
+            SlintAction::ReopenClosedTab => {
+                if let Some(tab) = self.state.reopen_last_closed(now) {
+                    if self.panel_webview.is_some() {
+                        self.close_panel(now);
+                    }
+                    self.navigate_tab_webview(&tab.id, &tab.url, now);
+                    self.sync_window_title();
+                    self.sync_slint_chrome();
+                } else {
+                    self.slint_chrome
+                        .show_toast("No hay pestañas cerradas recientes", false);
+                }
+            }
+            SlintAction::Zoom(direction) => {
+                self.zoom_percent = match direction.trim().to_ascii_lowercase().as_str() {
+                    "in" | "up" | "+" => (self.zoom_percent + 10).min(200),
+                    "out" | "down" | "-" => self.zoom_percent.saturating_sub(10).max(50),
+                    _ => 100,
+                };
+                if let Some(aid) = self.state.active_tab_id().map(str::to_string) {
+                    self.apply_zoom_to_tab(&aid);
+                }
+                self.slint_chrome.set_zoom_percent(self.zoom_percent);
+            }
+            SlintAction::OpenPanel { panel, tab } => {
+                self.open_panel(&panel, tab.as_deref(), now);
+            }
+            SlintAction::DismissToast => self.slint_chrome.dismiss_toast(),
+            SlintAction::FocusOmnibox => self.slint_chrome.focus_omnibox(),
+            SlintAction::Escape => {
+                if self.panel_webview.is_some() {
+                    self.close_panel(now);
+                }
+            }
         }
     }
 
@@ -1396,20 +1854,22 @@ impl BrowserShell {
             }
         };
 
-        // 1) Layout multi-WebView
-        if let UiMessage::SetLayout {
-            top,
-            bottom,
-            content_visible,
-        } = message
-        {
-            self.layout = ChromeLayout {
-                top: top.max(0.0),
-                bottom: bottom.max(0.0),
-                content_visible,
-            };
-            self.sync_tab_views();
+        // 1) Layout multi-WebView (Slint controla la altura superior nativa; ignoramos SetLayout HTML)
+        if matches!(message, UiMessage::SetLayout { .. }) {
             return;
+        }
+        if matches!(message, UiMessage::ClosePanel) {
+            self.close_panel(now);
+            return;
+        }
+        if matches!(message, UiMessage::ToggleYoutubeCine) {
+            self.handle_slint_action(SlintAction::ToggleYoutubeCine, now);
+            return;
+        }
+        if matches!(message, UiMessage::GetState) {
+            if let Some((panel, tab)) = self.pending_panel.take() {
+                self.push_event(&CoreEvent::OpenPanel { panel, tab }, now);
+            }
         }
 
         // 2) Motor de módulos (Fase 3)
@@ -1640,6 +2100,7 @@ impl BrowserShell {
                 network_mode,
                 builtin_shield,
                 youtube_h264,
+                youtube_lite,
                 max_live_tabs,
             } => {
                 let next_gpu = normalize_gpu_mode(&gpu_mode).to_string();
@@ -1647,10 +2108,12 @@ impl BrowserShell {
                 let net_changed = self.network_mode != next_net;
                 let shield_changed = self.builtin_shield != builtin_shield;
                 let h264_changed = self.youtube_h264 != youtube_h264;
+                let lite_changed = self.youtube_lite != youtube_lite;
                 self.gpu_mode = next_gpu;
                 self.network_mode = next_net;
                 self.builtin_shield = builtin_shield;
                 self.youtube_h264 = youtube_h264;
+                self.youtube_lite = youtube_lite;
                 if let Some(limit) = max_live_tabs {
                     self.state.max_live_tabs = limit.clamp(1, 12);
                 }
@@ -1666,6 +2129,10 @@ impl BrowserShell {
                         if self.youtube_h264 { "1" } else { "0" },
                     );
                     let _ = db.set_setting(
+                        "youtube_lite",
+                        if self.youtube_lite { "1" } else { "0" },
+                    );
+                    let _ = db.set_setting(
                         "max_live_tabs",
                         &self.state.max_live_tabs.to_string(),
                     );
@@ -1674,7 +2141,7 @@ impl BrowserShell {
                 if self.network_mode == "proxy" {
                     self.ensure_proxy_started(now);
                 }
-                if net_changed || shield_changed || h264_changed {
+                if net_changed || shield_changed || h264_changed || lite_changed {
                     let old_views: Vec<WebView> = self.tab_views.drain().map(|(_, wv)| wv).collect();
                     for wv in old_views {
                         win_webview2::close_webview(wv);
@@ -1697,8 +2164,8 @@ impl BrowserShell {
                 self.emit_memory_stats(now);
                 self.log_and_push_info(
                     format!(
-                        "Rendimiento actualizado · GPU={} · Red={} · Escudo={} ({total_rules} reglas) · H264={} · Máx vivas={}",
-                        self.gpu_mode, self.network_mode, self.builtin_shield, self.youtube_h264, self.state.max_live_tabs
+                        "Rendimiento actualizado · GPU={} · Red={} · Escudo={} ({total_rules} reglas) · YT-Lite={} · H264={} · Máx vivas={}",
+                        self.gpu_mode, self.network_mode, self.builtin_shield, self.youtube_lite, self.youtube_h264, self.state.max_live_tabs
                     ),
                     now,
                 );
@@ -2063,33 +2530,197 @@ impl BrowserShell {
                     }
                 }
             }
-            UiMessage::BackupExport { path, passphrase } => {
+            UiMessage::DetectBrowsers => {
+                let browsers = migration::detect_installed_browsers();
+                self.push_event(&CoreEvent::DetectedBrowsers { browsers }, now);
+            }
+            UiMessage::ImportFromBrowser {
+                browser_id,
+                bookmarks,
+                history,
+                cookies,
+            } => {
+                let res = self
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("base SQLite no disponible"))
+                    .and_then(|db| {
+                        migration::import_from_detected_browser(
+                            &browser_id,
+                            db,
+                            bookmarks,
+                            history,
+                            cookies,
+                            now as i64,
+                        )
+                    });
+                match res {
+                    Ok((browser, bm, hist, parsed_cookies)) => {
+                        let injected = if !parsed_cookies.is_empty() {
+                            self.import_cookies_into_live_webview(&parsed_cookies)
+                        } else {
+                            0
+                        };
+                        let items = self.bookmarks_snapshot();
+                        self.push_event(&CoreEvent::BookmarksList { items }, now);
+                        let msg = format!(
+                            "Importado de {}: {bm} marcadores, {hist} historial, {injected} cookies.",
+                            browser.name
+                        );
+                        self.log_and_push_info(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: true,
+                                message: msg,
+                                bookmarks: bm,
+                                history: hist,
+                                cookies: injected,
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("Error importando de {browser_id}: {err}");
+                        self.log_and_push_error(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: false,
+                                message: msg,
+                                bookmarks: 0,
+                                history: 0,
+                                cookies: 0,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::ImportCookiesFile { path, passphrase } => {
+                let src = PathBuf::from(path.trim());
+                match migration::load_cookies_from_file(&src, passphrase.as_deref()) {
+                    Ok(cookies) => {
+                        let injected = self.import_cookies_into_live_webview(&cookies);
+                        let msg = format!(
+                            "Cookies importadas desde {}: {injected}/{} aplicadas en WebView2.",
+                            src.display(),
+                            cookies.len()
+                        );
+                        self.log_and_push_info(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: true,
+                                message: msg,
+                                bookmarks: 0,
+                                history: 0,
+                                cookies: injected,
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("No se pudieron importar cookies: {err}");
+                        self.log_and_push_error(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: false,
+                                message: msg,
+                                bookmarks: 0,
+                                history: 0,
+                                cookies: 0,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::ExportCookiesEncrypted { path, passphrase } => {
+                let target = if path.trim().is_empty() {
+                    self.data_dir
+                        .join(format!("millm-cookies-{now}.millm-cookies.enc"))
+                } else {
+                    PathBuf::from(path.trim())
+                };
+                match self
+                    .export_cookies_from_live_webview()
+                    .and_then(|cookies| {
+                        migration::export_cookies_encrypted(&cookies, &target, &passphrase, now)
+                    }) {
+                    Ok(n) => {
+                        let msg = format!("Exportadas {n} cookies cifradas en {}", target.display());
+                        self.log_and_push_info(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: true,
+                                message: msg,
+                                bookmarks: 0,
+                                history: 0,
+                                cookies: n,
+                            },
+                            now,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("No se pudieron exportar cookies: {err}");
+                        self.log_and_push_error(msg.clone(), now);
+                        self.push_event(
+                            &CoreEvent::MigrationStatus {
+                                ok: false,
+                                message: msg,
+                                bookmarks: 0,
+                                history: 0,
+                                cookies: 0,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            UiMessage::BackupExport {
+                path,
+                passphrase,
+                include_cookies,
+            } => {
                 let target = if path.trim().is_empty() {
                     self.data_dir
                         .join(format!("millm-backup-{now}.millm-backup.enc"))
                 } else {
                     PathBuf::from(path.trim())
                 };
+                let cookies = if include_cookies {
+                    self.export_cookies_from_live_webview().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let res = self
                     .db
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("base SQLite no disponible"))
                     .and_then(|db| {
-                        backup::export_encrypted(db, &self.data_dir, &target, &passphrase, now)
+                        backup::export_encrypted_with_cookies(
+                            db,
+                            &self.data_dir,
+                            &target,
+                            &passphrase,
+                            now,
+                            cookies,
+                        )
                     });
                 match res {
                     Ok(summary) => {
                         self.log_and_push_info(
                             format!(
-                                "Backup cifrado exportado en {} ({} módulos, {} bytes DB).",
-                                summary.path, summary.modules_count, summary.db_bytes
+                                "Backup cifrado v2 exportado en {} ({} módulos, {} cookies, {} bytes DB).",
+                                summary.path, summary.modules_count, summary.cookies_count, summary.db_bytes
                             ),
                             now,
                         );
                         self.push_event(
                             &CoreEvent::BackupStatus {
                                 ok: true,
-                                message: format!("Respaldo cifrado guardado en {}", summary.path),
+                                message: format!(
+                                    "Respaldo cifrado guardado en {} ({} cookies).",
+                                    summary.path, summary.cookies_count
+                                ),
                                 summary: Some(Box::new(summary)),
                             },
                             now,
@@ -2113,7 +2744,8 @@ impl BrowserShell {
                 let db_path = self.data_dir.join("millm-browser.sqlite3");
                 // Cerrar conexión SQLite antes de reemplazar el archivo (crítico en Windows).
                 self.db = None;
-                let import_res = backup::import_encrypted(&src, &self.data_dir, &passphrase);
+                let import_res =
+                    backup::import_encrypted_with_cookies(&src, &self.data_dir, &passphrase);
                 match Db::open(&db_path) {
                     Ok(reopened) => self.db = Some(reopened),
                     Err(err) => {
@@ -2124,7 +2756,12 @@ impl BrowserShell {
                     }
                 }
                 match import_res {
-                    Ok(summary) => {
+                    Ok((summary, imported_cookies)) => {
+                        let applied_cookies = if !imported_cookies.is_empty() {
+                            self.import_cookies_into_live_webview(&imported_cookies)
+                        } else {
+                            0
+                        };
                         let (new_base, rules_err) = RulesEngine::load(&self.data_dir);
                         if let Some(w) = rules_err {
                             self.log_and_push_warn(w, now);
@@ -2140,9 +2777,11 @@ impl BrowserShell {
                             }
                         }
                         let total_rules = self.recompose_proxy_rules();
+                        let bm_items = self.bookmarks_snapshot();
+                        self.push_event(&CoreEvent::BookmarksList { items: bm_items }, now);
                         self.log_and_push_info(
                             format!(
-                                "Perfil restaurado desde {} ({} módulos).",
+                                "Perfil restaurado desde {} ({} módulos, {applied_cookies} cookies).",
                                 summary.path, summary.modules_count
                             ),
                             now,
@@ -2151,7 +2790,7 @@ impl BrowserShell {
                             &CoreEvent::BackupStatus {
                                 ok: true,
                                 message: format!(
-                                    "Perfil restaurado correctamente ({} módulos).",
+                                    "Perfil restaurado correctamente ({} módulos, {applied_cookies} cookies).",
                                     summary.modules_count
                                 ),
                                 summary: Some(Box::new(summary)),
@@ -2707,6 +3346,12 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         .get_setting("youtube_h264")
         .ok()
         .flatten()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let youtube_lite = db
+        .get_setting("youtube_lite")
+        .ok()
+        .flatten()
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
 
@@ -2850,31 +3495,41 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         .context("no se pudo crear la ventana nativa (tao)")?;
     let host = WebViewHost::new(window)?;
     let initial_size = host.logical_size();
+    let initial_scale = host.window.scale_factor().max(0.5);
+    let init_phys = host.window.inner_size();
 
-    // --- Un solo WebContext compartido (`wv_profile`) para Chrome UI + pestañas normales QUIC ---
-    // Los contextos privado y proxy se inicializan perezosamente solo si el usuario los abre.
-    let mut profile_ctx = WebContext::new(Some(data_dir.join("wv_profile")));
-
-    // --- WebView del Chrome UI (SIN PAGE_SDK y SIN proxy) ---
+    // --- UI nativa Slint (`renderer-software`): 0 MB de WebView2 al arrancar ---
     let (chrome_ipc_tx, chrome_ipc_rx) = mpsc::channel::<String>();
-    let chrome_wake = event_proxy.clone();
-
-    let chrome_builder = WebViewBuilder::with_web_context(&mut profile_ctx)
-        .with_html(chrome_html())
-        .with_bounds(full_rect(initial_size.0, initial_size.1))
-        .with_visible(true)
-        .with_background_color((9, 11, 16, 255))
-        .with_devtools(cfg!(debug_assertions))
-        .with_clipboard(true)
-        .with_ipc_handler(move |req| {
-            let body = req.body().clone();
-            if chrome_ipc_tx.send(body).is_ok() {
-                let _ = chrome_wake.send_event(UserEvent::ChromeIpc);
+    let (slint_action_tx, slint_action_rx) = mpsc::channel::<SlintAction>();
+    let slint_wake = event_proxy.clone();
+    let mut slint_chrome = SlintChromeHost::init(
+        init_phys.width,
+        init_phys.height,
+        initial_scale,
+        slint_action_tx,
+        move || {
+            let _ = slint_wake.send_event(UserEvent::SlintAction);
+        },
+    )?;
+    slint_chrome.set_shield_count(rules_len(&rules));
+    if let Ok(Some(canvas_raw)) = db.get_setting("custom_canvas_json") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&canvas_raw) {
+            if let Some(title) = v.get("brand_title").and_then(|x| x.as_str()) {
+                slint_chrome.set_brand_title(title);
             }
-        });
-    let chrome_webview = host
-        .build_child(chrome_builder)
-        .map_err(|err| anyhow::anyhow!("no se pudo crear el WebView del Chrome (wry): {err}"))?;
+        }
+    }
+    let init_bookmarks: Vec<BookmarkItemView> = db
+        .list_bookmarks(120)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(url, title, created_at)| BookmarkItemView {
+            url,
+            title,
+            created_at,
+        })
+        .collect();
+    slint_chrome.sync_bookmarks(&init_bookmarks, !init_bookmarks.is_empty());
 
     let (content_ipc_tx, content_ipc_rx) = mpsc::channel::<(String, String)>();
     let (content_nav_tx, content_nav_rx) = mpsc::channel::<ContentNavEvent>();
@@ -2887,19 +3542,27 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let wasm_registry = SandboxRegistry::load(data_dir.clone());
 
     console.info(
-        "MiLLM Browser listo: Contexto WebView2 unificado, Eco GPU H.264, Escudo QUIC, Multi-IA (DeepSeek/Claude/OpenAI/Gemini/OpenRouter/Local), Lienzo Vivo y Sandbox WASM.",
+        "MiLLM Browser v2.0 listo: UI nativa Slint (0 MB WebView2 al arrancar), objetivo ≤ 200 MB YT (Modo Cine 200M + Auto-Trim), migración de datos/cookies (Fase 2.1) y Lienzo Vivo Multi-IA.",
         now,
     );
 
+    let initial_top = slint_chrome.chrome_top_height();
     let mut shell = BrowserShell {
         host,
-        profile_ctx,
+        profile_ctx: None,
         private_ctx: None,
         proxy_content_ctx: None,
         proxy_private_ctx: None,
-        chrome_webview,
+        slint_chrome,
+        panel_webview: None,
+        pending_panel: None,
+        panel_ipc_tx: chrome_ipc_tx,
         tab_views: HashMap::new(),
-        layout: ChromeLayout::default(),
+        layout: ChromeLayout {
+            top: initial_top,
+            bottom: 0.0,
+            content_visible: true,
+        },
         win_size: initial_size,
         should_exit: false,
         state,
@@ -2913,9 +3576,11 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         network_mode,
         builtin_shield,
         youtube_h264,
+        youtube_lite,
         zoom_percent: 100,
         blocked_requests: Arc::new(AtomicU64::new(0)),
         was_minimized: false,
+        last_auto_trim_unix: 0,
         base_rules,
         rules,
         proxy_addr,
@@ -2938,9 +3603,10 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         page_ctx_seq: 0,
     };
 
-    // Si vino una URL por CLI, cargar su WebView hijo desde el arranque.
+    // Si vino una URL por CLI, cargar WebView2 recién ahora; si no, queda en 0 procesos WebView2.
     shell.sync_tab_views();
     shell.emit_memory_stats(now);
+    shell.present_slint(true);
 
     let mut next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
     let mut next_mem_check = Instant::now() + MEMORY_POLL_INTERVAL;
@@ -2954,6 +3620,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 let now_inst = Instant::now();
                 let now = crate::core::now_unix();
+                shell.slint_chrome.tick_toast();
                 if now_inst >= next_sleep_check {
                     shell.handle_sleep_tick(now);
                     next_sleep_check = now_inst + SLEEP_CHECK_INTERVAL;
@@ -2962,7 +3629,20 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                     shell.emit_memory_stats(now);
                     next_mem_check = now_inst + MEMORY_POLL_INTERVAL;
                 }
+                shell.present_slint(false);
                 *control_flow = ControlFlow::WaitUntil(next_sleep_check.min(next_mem_check));
+            }
+            Event::UserEvent(UserEvent::SlintAction) => {
+                while let Ok(action) = slint_action_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.handle_slint_action(action, now);
+                    if shell.should_exit {
+                        shell.shutdown_cleanly();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+                shell.present_slint(false);
             }
             Event::UserEvent(UserEvent::ChromeIpc) => {
                 while let Ok(raw) = chrome_ipc_rx.try_recv() {
@@ -2974,18 +3654,21 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                         return;
                     }
                 }
+                shell.present_slint(false);
             }
             Event::UserEvent(UserEvent::ContentIpc) => {
                 while let Ok((tab_id, raw)) = content_ipc_rx.try_recv() {
                     let now = crate::core::now_unix();
                     shell.handle_content_ipc(&tab_id, &raw, now);
                 }
+                shell.present_slint(false);
             }
             Event::UserEvent(UserEvent::ContentNav) => {
                 while let Ok(nav_ev) = content_nav_rx.try_recv() {
                     let now = crate::core::now_unix();
                     shell.handle_content_nav(nav_ev, now);
                 }
+                shell.present_slint(false);
             }
             Event::UserEvent(UserEvent::Proxy) => {
                 while let Ok(ev) = proxy_rx.try_recv() {
@@ -3011,6 +3694,12 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                     let now = crate::core::now_unix();
                     shell.handle_wasm_result(report, now);
                 }
+            }
+            Event::RedrawRequested(_) => {
+                shell.present_slint(true);
+            }
+            Event::MainEventsCleared => {
+                shell.present_slint(false);
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(new_size),
@@ -3056,6 +3745,18 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 shell.shutdown_cleanly();
                 *control_flow = ControlFlow::Exit;
             }
+            Event::WindowEvent { ref event, .. } => {
+                if let Some(action) = shell.slint_chrome.handle_tao_event(event) {
+                    let now = crate::core::now_unix();
+                    shell.handle_slint_action(action, now);
+                    if shell.should_exit {
+                        shell.shutdown_cleanly();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+                shell.present_slint(false);
+            }
             _ => {}
         }
     });
@@ -3075,9 +3776,9 @@ mod tests {
 
         let eco = webview2_args_for_mode("eco");
         assert!(eco.contains("--process-per-site"));
-        assert!(eco.contains("--renderer-process-limit=3"));
-        assert!(eco.contains("--disk-cache-size=52428800"));
-        assert!(eco.contains("--js-flags=--max-old-space-size=256"));
+        assert!(eco.contains("--renderer-process-limit=2"));
+        assert!(eco.contains("--disk-cache-size=33554432"));
+        assert!(eco.contains("--max-old-space-size=160"));
         assert!(eco.contains("--disable-gpu-shader-disk-cache"));
         assert!(eco.contains("--enable-quic"));
         assert!(!eco.contains("--disable-gpu "));

@@ -216,7 +216,9 @@
     wasmModules: [],
     vault: { exists: false, unlocked: false, entries: [] },
     quickAi: { active_provider: "deepseek", providers: [] },
-    perf: { gpu_mode: "eco", network_mode: "direct", builtin_shield: true, youtube_h264: true, max_live_tabs: 3, restart_needed: false },
+    perf: { gpu_mode: "eco", network_mode: "direct", builtin_shield: true, youtube_h264: false, youtube_lite: true, max_live_tabs: 3, restart_needed: false },
+    panelOnly: false,
+    detectedBrowsers: [],
     telemetry: null,
     history: [],
     downloads: [],
@@ -776,6 +778,12 @@
     if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
   }
 
+  function closePanelIfNeeded() {
+    if (app.panelOnly && !app.settingsOpen && !app.consoleOpen && !app.aiOpen) {
+      dispatch({ type: "close_panel" });
+    }
+  }
+
   function setAiDrawer(open, expandOpt) {
     app.aiOpen = Boolean(open);
     if (!app.aiOpen) app.aiExpanded = false;
@@ -813,6 +821,8 @@
           if (ci) ci.focus();
         }
       }, 30);
+    } else {
+      closePanelIfNeeded();
     }
     syncLayout();
   }
@@ -1018,6 +1028,8 @@
       $("settingsPanel").classList.add("hidden");
       $("aiDrawer").classList.remove("expanded");
       renderLogs();
+    } else {
+      closePanelIfNeeded();
     }
     syncLayout();
   }
@@ -1101,6 +1113,8 @@
       dispatch({ type: "get_perf_settings" });
       dispatch({ type: "telemetry_get" });
       dispatch({ type: "get_history" });
+    } else if (tabName === "backup") {
+      dispatch({ type: "detect_browsers" });
     }
   }
 
@@ -1113,6 +1127,8 @@
       $("consolePanel").classList.add("hidden");
       $("aiDrawer").classList.remove("expanded");
       switchSettingsTab(targetTab || app.activeSettingsTab);
+    } else {
+      closePanelIfNeeded();
     }
     syncLayout();
   }
@@ -1123,7 +1139,8 @@
     if ($("gpuModeSelect")) $("gpuModeSelect").value = p.gpu_mode || "eco";
     if ($("networkModeSelect")) $("networkModeSelect").value = p.network_mode || "direct";
     if ($("chkBuiltinShield")) $("chkBuiltinShield").checked = Boolean(p.builtin_shield);
-    if ($("chkYoutubeH264")) $("chkYoutubeH264").checked = p.youtube_h264 !== false;
+    if ($("chkYoutubeLite")) $("chkYoutubeLite").checked = p.youtube_lite !== false;
+    if ($("chkYoutubeH264")) $("chkYoutubeH264").checked = Boolean(p.youtube_h264);
     if ($("maxLiveTabsSelect")) $("maxLiveTabsSelect").value = String(p.max_live_tabs || app.maxLiveTabs || 3);
     if ($("perfRestartBadge")) $("perfRestartBadge").classList.toggle("hidden", !p.restart_needed);
   }
@@ -1136,8 +1153,43 @@
       gpu_mode: $("gpuModeSelect").value || "eco",
       network_mode: $("networkModeSelect").value || "direct",
       builtin_shield: Boolean($("chkBuiltinShield").checked),
+      youtube_lite: Boolean(!$("chkYoutubeLite") || $("chkYoutubeLite").checked),
       youtube_h264: Boolean($("chkYoutubeH264") && $("chkYoutubeH264").checked),
       max_live_tabs: maxLive
+    });
+  }
+
+  function renderDetectedBrowsers() {
+    const box = $("detectedBrowsersList");
+    if (!box) return;
+    box.textContent = "";
+    if (!app.detectedBrowsers.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "Tocá «Detectar navegadores» para buscar perfiles locales (Chrome, Edge, Brave, Opera, Vivaldi, Firefox).";
+      box.appendChild(p);
+      return;
+    }
+    app.detectedBrowsers.forEach((b) => {
+      const row = document.createElement("div");
+      row.className = "history-row";
+      const lbl = document.createElement("span");
+      lbl.className = "history-url";
+      const caps = [
+        b.has_bookmarks ? "Marcadores" : null,
+        b.has_history ? "Historial" : null,
+        b.has_cookies ? "Cookies" : null
+      ].filter(Boolean).join(" · ");
+      lbl.textContent = b.name + " (" + (caps || "sin datos") + ")";
+      lbl.title = b.profile_path;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-mini primary-mini";
+      btn.textContent = "Importar";
+      btn.dataset.importBrowser = b.id;
+      row.appendChild(lbl);
+      row.appendChild(btn);
+      box.appendChild(row);
     });
   }
 
@@ -1617,6 +1669,35 @@
       case "backup_status":
         setMsg("backupMsg", String(ev.message || ""), !ev.ok);
         break;
+      case "open_panel":
+        app.panelOnly = true;
+        document.body.classList.add("panel-only");
+        // Asignar flags antes de ocultar los otros paneles para evitar disparar close_panel por error.
+        app.settingsOpen = ev.panel !== "ai" && ev.panel !== "console";
+        app.consoleOpen = ev.panel === "console";
+        app.aiOpen = ev.panel === "ai";
+        if (ev.panel === "ai") {
+          $("settingsPanel").classList.add("hidden");
+          $("consolePanel").classList.add("hidden");
+          setAiDrawer(true, true);
+        } else if (ev.panel === "console") {
+          $("settingsPanel").classList.add("hidden");
+          $("aiDrawer").classList.add("hidden");
+          setConsole(true);
+        } else {
+          $("consolePanel").classList.add("hidden");
+          $("aiDrawer").classList.add("hidden");
+          setSettings(true, ev.tab || "privacy");
+        }
+        break;
+      case "detected_browsers":
+        app.detectedBrowsers = Array.isArray(ev.browsers) ? ev.browsers : [];
+        renderDetectedBrowsers();
+        break;
+      case "migration_status":
+        setMsg("migrationMsg", String(ev.message || ""), !ev.ok);
+        showToast(String(ev.message || ""), !ev.ok);
+        break;
       case "wasm_snapshot":
         app.wasmModules = Array.isArray(ev.modules) ? ev.modules : [];
         renderWasm();
@@ -1889,6 +1970,7 @@
   $("gpuModeSelect").addEventListener("change", savePerfSettings);
   $("networkModeSelect").addEventListener("change", savePerfSettings);
   $("chkBuiltinShield").addEventListener("change", savePerfSettings);
+  if ($("chkYoutubeLite")) $("chkYoutubeLite").addEventListener("change", savePerfSettings);
   if ($("chkYoutubeH264")) $("chkYoutubeH264").addEventListener("change", savePerfSettings);
   if ($("maxLiveTabsSelect")) $("maxLiveTabsSelect").addEventListener("change", savePerfSettings);
   if ($("btnRamMeter")) {
@@ -2046,12 +2128,52 @@
     });
   });
 
-  // ---- Backup ----
+  // ---- Backup y Migración (Fase 2.1) ----
+  if ($("btnDetectBrowsers")) {
+    $("btnDetectBrowsers").addEventListener("click", () => {
+      setMsg("migrationMsg", "Buscando perfiles instalados...", false);
+      dispatch({ type: "detect_browsers" });
+    });
+  }
+  if ($("detectedBrowsersList")) {
+    $("detectedBrowsersList").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-import-browser]");
+      if (!btn) return;
+      setMsg("migrationMsg", "Importando datos locales...", false);
+      dispatch({
+        type: "import_from_browser",
+        browser_id: btn.dataset.importBrowser,
+        bookmarks: Boolean(!$("chkMigBookmarks") || $("chkMigBookmarks").checked),
+        history: Boolean(!$("chkMigHistory") || $("chkMigHistory").checked),
+        cookies: Boolean($("chkMigCookies") && $("chkMigCookies").checked)
+      });
+    });
+  }
+  if ($("btnCookiesImport")) {
+    $("btnCookiesImport").addEventListener("click", () => {
+      const path = ($("cookiesImportPath") && $("cookiesImportPath").value.trim()) || "";
+      const pass = ($("cookiesImportPass") && $("cookiesImportPass").value) || "";
+      if ($("cookiesImportPass")) $("cookiesImportPass").value = "";
+      if (!path) { setMsg("migrationMsg", "Indicá la ruta del archivo de cookies.", true); return; }
+      setMsg("migrationMsg", "Importando cookies...", false);
+      dispatch({ type: "import_cookies_file", path, passphrase: pass || null });
+    });
+  }
+  if ($("btnCookiesExport")) {
+    $("btnCookiesExport").addEventListener("click", () => {
+      const path = ($("cookiesExportPath") && $("cookiesExportPath").value.trim()) || "";
+      const pass = ($("cookiesExportPass") && $("cookiesExportPass").value) || "";
+      if ($("cookiesExportPass")) $("cookiesExportPass").value = "";
+      setMsg("migrationMsg", "Exportando cookies cifradas...", false);
+      dispatch({ type: "export_cookies_encrypted", path, passphrase: pass });
+    });
+  }
   $("btnBackupExport").addEventListener("click", () => {
     const pass = $("backupExportPass").value;
     $("backupExportPass").value = "";
+    const includeCookies = Boolean($("chkBackupIncludeCookies") && $("chkBackupIncludeCookies").checked);
     setMsg("backupMsg", "Exportando...", false);
-    dispatch({ type: "backup_export", path: $("backupExportPath").value.trim(), passphrase: pass });
+    dispatch({ type: "backup_export", path: $("backupExportPath").value.trim(), passphrase: pass, include_cookies: includeCookies });
   });
   $("btnBackupImport").addEventListener("click", () => {
     const path = $("backupImportPath").value.trim();

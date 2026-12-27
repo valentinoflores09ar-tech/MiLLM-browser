@@ -20,12 +20,13 @@ use crate::modules::manager::{MANIFEST_FILE, MODULES_DIR};
 use crate::modules::manifest;
 use crate::proxy::rules_engine::{RulesEngine, RULES_FILE};
 use crate::storage::db::Db;
+use crate::storage::migration::StoredCookie;
 use crate::vault::crypto::{
     decrypt_with_passphrase, encrypt_with_passphrase, EncryptedEnvelope,
 };
 
 const BACKUP_AAD: &[u8] = b"millm-browser-backup-v1";
-const BACKUP_FORMAT_VERSION: u32 = 1;
+const BACKUP_FORMAT_VERSION: u32 = 2;
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +43,8 @@ struct ProfileBackupPayload {
     db_sqlite_b64: String,
     net_rules_json: Option<String>,
     modules: Vec<BackupModuleFile>,
+    #[serde(default)]
+    cookies: Vec<StoredCookie>,
 }
 
 /// Resumen devuelto a la UI y consola tras exportar o importar un respaldo.
@@ -51,16 +54,31 @@ pub struct BackupSummary {
     pub db_bytes: usize,
     pub modules_count: usize,
     pub has_net_rules: bool,
+    #[serde(default)]
+    pub cookies_count: usize,
     pub exported_at_unix: u64,
 }
 
 /// Exporta la base SQLite abierta, `net_rules.json` y los módulos a un archivo cifrado.
+#[allow(dead_code)]
 pub fn export_encrypted(
     db: &Db,
     data_dir: &Path,
     output_path: &Path,
     passphrase: &str,
     now: u64,
+) -> anyhow::Result<BackupSummary> {
+    export_encrypted_with_cookies(db, data_dir, output_path, passphrase, now, Vec::new())
+}
+
+/// Exporta el perfil completo incluyendo opcionalmente cookies de WebView2.
+pub fn export_encrypted_with_cookies(
+    db: &Db,
+    data_dir: &Path,
+    output_path: &Path,
+    passphrase: &str,
+    now: u64,
+    cookies: Vec<StoredCookie>,
 ) -> anyhow::Result<BackupSummary> {
     let db_bytes = db.snapshot_bytes(&std::env::temp_dir())?;
     if !db_bytes.starts_with(SQLITE_MAGIC) {
@@ -101,6 +119,7 @@ pub fn export_encrypted(
         db_bytes: db_bytes.len(),
         modules_count: modules.len(),
         has_net_rules: net_rules_json.is_some(),
+        cookies_count: cookies.len(),
         exported_at_unix: now,
     };
 
@@ -111,6 +130,7 @@ pub fn export_encrypted(
         db_sqlite_b64: STANDARD.encode(&db_bytes),
         net_rules_json,
         modules,
+        cookies,
     };
 
     let mut plain = serde_json::to_vec(&payload)?;
@@ -131,11 +151,22 @@ pub fn export_encrypted(
 /// Descifra, valida y restaura un perfil en `target_data_dir`.
 /// Nota: el llamador debe cerrar primero cualquier conexión abierta a
 /// `<target_data_dir>/millm-browser.sqlite3` (especialmente en Windows).
+#[allow(dead_code)]
 pub fn import_encrypted(
     input_path: &Path,
     target_data_dir: &Path,
     passphrase: &str,
 ) -> anyhow::Result<BackupSummary> {
+    let (summary, _) = import_encrypted_with_cookies(input_path, target_data_dir, passphrase)?;
+    Ok(summary)
+}
+
+/// Descifra y restaura un perfil devolviendo además las cookies almacenadas (si v2).
+pub fn import_encrypted_with_cookies(
+    input_path: &Path,
+    target_data_dir: &Path,
+    passphrase: &str,
+) -> anyhow::Result<(BackupSummary, Vec<StoredCookie>)> {
     let raw = fs::read_to_string(input_path)
         .map_err(|e| anyhow::anyhow!("no se pudo leer el backup {}: {e}", input_path.display()))?;
     let envelope: EncryptedEnvelope = serde_json::from_str(&raw)
@@ -146,7 +177,7 @@ pub fn import_encrypted(
     plain.zeroize();
     let payload = parsed.map_err(|e| anyhow::anyhow!("contenido de backup corrupto: {e}"))?;
 
-    if payload.format_version != BACKUP_FORMAT_VERSION {
+    if payload.format_version != 1 && payload.format_version != BACKUP_FORMAT_VERSION {
         anyhow::bail!(
             "versión de backup no soportada: {}",
             payload.format_version
@@ -209,13 +240,18 @@ pub fn import_encrypted(
         fs::write(mdir.join(MANIFEST_FILE), manifest_json)?;
     }
 
-    Ok(BackupSummary {
-        path: input_path.display().to_string(),
-        db_bytes: db_bytes.len(),
-        modules_count: validated_modules.len(),
-        has_net_rules: payload.net_rules_json.is_some(),
-        exported_at_unix: payload.exported_at_unix,
-    })
+    let cookies_count = payload.cookies.len();
+    Ok((
+        BackupSummary {
+            path: input_path.display().to_string(),
+            db_bytes: db_bytes.len(),
+            modules_count: validated_modules.len(),
+            has_net_rules: payload.net_rules_json.is_some(),
+            cookies_count,
+            exported_at_unix: payload.exported_at_unix,
+        },
+        payload.cookies,
+    ))
 }
 
 #[cfg(test)]

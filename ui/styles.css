@@ -44,6 +44,26 @@ body.web-active #stage {
   display: none !important;
 }
 
+/* Modo panel bajo demanda dentro del shell nativo Slint (v2.0):
+   oculta la barra HTML y ocupa 100vh limpio debajo de la barra Slint. */
+body.panel-only #chromeTop {
+  display: flex;
+}
+body.panel-only #tabStrip,
+body.panel-only #chromeBar,
+body.panel-only #bookmarksBar,
+body.panel-only #findBar,
+body.panel-only #stage {
+  display: none !important;
+}
+body.panel-only #settingsPanel,
+body.panel-only #consolePanel,
+body.panel-only #aiDrawer {
+  flex: 1 1 auto;
+  height: 100vh;
+  max-height: 100vh;
+}
+
 body.compact-chrome .tab-strip {
   height: 31px;
   padding-top: 3px;

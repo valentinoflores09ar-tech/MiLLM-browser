@@ -16,6 +16,7 @@ use std::sync::{Arc, RwLock};
 use wry::WebView;
 
 use crate::proxy::RulesEngine;
+use crate::storage::migration::StoredCookie;
 
 #[cfg(windows)]
 mod imp {
@@ -24,12 +25,13 @@ mod imp {
     use std::sync::{Arc, RwLock};
 
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_8,
+        ICoreWebView2Cookie, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_8,
         ICoreWebView2Environment8, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     };
     use webview2_com::{
-        take_pwstr, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+        take_pwstr, GetCookiesCompletedHandler, TrySuspendCompletedHandler,
+        WebResourceRequestedEventHandler,
     };
     use windows::Win32::Foundation::{CloseHandle, BOOL};
     use windows::Win32::System::Com::IStream;
@@ -41,10 +43,11 @@ mod imp {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ,
     };
     use windows::Win32::System::WinRT::EventRegistrationToken;
-    use windows_core::{w, Interface, PWSTR};
+    use windows_core::{w, Interface, HSTRING, PWSTR};
     use wry::{WebView, WebViewExtWindows};
 
     use crate::proxy::RulesEngine;
+    use crate::storage::migration::StoredCookie;
 
     pub fn freeze_webview(wv: &WebView, playing_audio: bool) {
         let controller = wv.controller();
@@ -285,6 +288,140 @@ mod imp {
         let mb = (total_bytes as f64) / (1024.0 * 1024.0);
         ((mb * 10.0).round() / 10.0, counted)
     }
+
+    pub fn export_all_cookies(wv: &WebView) -> anyhow::Result<Vec<StoredCookie>> {
+        let controller = wv.controller();
+        // SAFETY: Queries CookieManager on the UI thread owning the WebView2 controller.
+        let cookie_manager = unsafe {
+            let core = controller
+                .CoreWebView2()
+                .map_err(|e| anyhow::anyhow!("CoreWebView2 no disponible: {e}"))?;
+            let core2 = core
+                .cast::<ICoreWebView2_2>()
+                .map_err(|e| anyhow::anyhow!("ICoreWebView2_2 no disponible: {e}"))?;
+            core2
+                .CookieManager()
+                .map_err(|e| anyhow::anyhow!("CookieManager no disponible: {e}"))?
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // SAFETY: Runs GetCookies async operation using webview2-com helper pumping STA messages.
+        let res = GetCookiesCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                cookie_manager.GetCookies(w!(""), &handler)?;
+                Ok(())
+            }),
+            Box::new(move |hresult, list| {
+                hresult?;
+                let mut out = Vec::new();
+                if let Some(list) = list {
+                    unsafe {
+                        let mut count = 0u32;
+                        list.Count(&mut count)?;
+                        for i in 0..count {
+                            let cookie: ICoreWebView2Cookie = list.GetValueAtIndex(i)?;
+                            let mut name_ptr = PWSTR::null();
+                            let mut val_ptr = PWSTR::null();
+                            let mut dom_ptr = PWSTR::null();
+                            let mut path_ptr = PWSTR::null();
+                            let _ = cookie.Name(&mut name_ptr);
+                            let _ = cookie.Value(&mut val_ptr);
+                            let _ = cookie.Domain(&mut dom_ptr);
+                            let _ = cookie.Path(&mut path_ptr);
+                            let mut expires = 0.0f64;
+                            let _ = cookie.Expires(&mut expires);
+                            let mut secure = BOOL(0);
+                            let _ = cookie.IsSecure(&mut secure);
+                            let mut http_only = BOOL(0);
+                            let _ = cookie.IsHttpOnly(&mut http_only);
+                            let name = if name_ptr.is_null() {
+                                String::new()
+                            } else {
+                                take_pwstr(name_ptr)
+                            };
+                            let value = if val_ptr.is_null() {
+                                String::new()
+                            } else {
+                                take_pwstr(val_ptr)
+                            };
+                            let domain = if dom_ptr.is_null() {
+                                String::new()
+                            } else {
+                                take_pwstr(dom_ptr)
+                            };
+                            let path = if path_ptr.is_null() {
+                                "/".to_string()
+                            } else {
+                                take_pwstr(path_ptr)
+                            };
+                            if !name.is_empty() && !domain.is_empty() {
+                                out.push(StoredCookie {
+                                    name,
+                                    value,
+                                    domain,
+                                    path,
+                                    expires_unix: (expires.is_finite() && expires > 0.0)
+                                        .then_some(expires),
+                                    is_secure: secure.as_bool(),
+                                    is_http_only: http_only.as_bool(),
+                                    same_site: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(out);
+                Ok(())
+            }),
+        );
+        if let Err(err) = res {
+            anyhow::bail!("no se pudieron leer cookies de WebView2: {err}");
+        }
+        Ok(rx.try_recv().unwrap_or_default())
+    }
+
+    pub fn import_cookies(wv: &WebView, cookies: &[StoredCookie]) -> usize {
+        let controller = wv.controller();
+        // SAFETY: Inserts validated cookies via CookieManager on the UI thread.
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return 0;
+            };
+            let Ok(core2) = core.cast::<ICoreWebView2_2>() else {
+                return 0;
+            };
+            let Ok(cm) = core2.CookieManager() else {
+                return 0;
+            };
+            let mut count = 0usize;
+            for c in cookies {
+                if c.name.trim().is_empty() || c.domain.trim().is_empty() {
+                    continue;
+                }
+                let path = if c.path.trim().is_empty() {
+                    "/"
+                } else {
+                    c.path.trim()
+                };
+                let Ok(cookie) = cm.CreateCookie(
+                    &HSTRING::from(c.name.trim()),
+                    &HSTRING::from(c.value.as_str()),
+                    &HSTRING::from(c.domain.trim()),
+                    &HSTRING::from(path),
+                ) else {
+                    continue;
+                };
+                let _ = cookie.SetIsSecure(BOOL::from(c.is_secure));
+                let _ = cookie.SetIsHttpOnly(BOOL::from(c.is_http_only));
+                if let Some(exp) = c.expires_unix.filter(|v| v.is_finite() && *v > 0.0) {
+                    let _ = cookie.SetExpires(exp);
+                }
+                if cm.AddOrUpdateCookie(&cookie).is_ok() {
+                    count += 1;
+                }
+            }
+            count
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -295,6 +432,7 @@ mod imp {
     use wry::WebView;
 
     use crate::proxy::RulesEngine;
+    use crate::storage::migration::StoredCookie;
 
     pub fn freeze_webview(wv: &WebView, _playing_audio: bool) {
         let _ = wv.set_visible(false);
@@ -344,6 +482,14 @@ mod imp {
         }
         (0.0, 1)
     }
+
+    pub fn export_all_cookies(_wv: &WebView) -> anyhow::Result<Vec<StoredCookie>> {
+        Ok(Vec::new())
+    }
+
+    pub fn import_cookies(_wv: &WebView, _cookies: &[StoredCookie]) -> usize {
+        0
+    }
 }
 
 pub fn freeze_webview(wv: &WebView, playing_audio: bool) {
@@ -380,4 +526,12 @@ pub fn trim_working_sets(extra_pids: &[u32]) -> usize {
 
 pub fn measure_total_ram_mb(extra_pids: &[u32]) -> (f64, usize) {
     imp::measure_total_ram_mb(extra_pids)
+}
+
+pub fn export_all_cookies(wv: &WebView) -> anyhow::Result<Vec<StoredCookie>> {
+    imp::export_all_cookies(wv)
+}
+
+pub fn import_cookies(wv: &WebView, cookies: &[StoredCookie]) -> usize {
+    imp::import_cookies(wv, cookies)
 }

@@ -46,6 +46,8 @@ pub struct Tab {
     pub has_audio: bool,
     pub has_unsaved_form: bool,
     pub scroll_y: u32,
+    #[serde(default)]
+    pub favicon: Option<String>,
     pub private: bool,
     pub last_active_unix: u64,
 }
@@ -61,6 +63,8 @@ pub struct TabView {
     pub pinned: bool,
     pub has_audio: bool,
     pub has_unsaved_form: bool,
+    #[serde(default)]
+    pub favicon: Option<String>,
     pub private: bool,
 }
 
@@ -75,6 +79,7 @@ impl From<&Tab> for TabView {
             pinned: tab.pinned,
             has_audio: tab.has_audio,
             has_unsaved_form: tab.has_unsaved_form,
+            favicon: tab.favicon.clone(),
             private: tab.private,
         }
     }
@@ -195,6 +200,7 @@ impl AppState {
             has_audio: false,
             has_unsaved_form: false,
             scroll_y: 0,
+            favicon: None,
             private: self.private_mode,
             last_active_unix: now,
         };
@@ -232,6 +238,7 @@ impl AppState {
             has_audio: false,
             has_unsaved_form: false,
             scroll_y: 0,
+            favicon: None,
             private: self.private_mode,
             last_active_unix: now,
         };
@@ -324,6 +331,13 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn set_tab_favicon(&mut self, id: &str, favicon: Option<String>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.favicon = favicon.filter(|s| !s.trim().is_empty());
+        }
+    }
+
     /// Actualiza URL (y opcionalmente título) de una pestaña.
     pub fn set_url(&mut self, id: &str, url: &str, title: Option<&str>) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
@@ -332,6 +346,7 @@ impl AppState {
         if tab.url != url {
             tab.has_unsaved_form = false;
             tab.scroll_y = 0;
+            tab.favicon = None;
         }
         tab.url = url.to_string();
         if let Some(t) = title {
@@ -440,6 +455,26 @@ impl AppState {
         evicted
     }
 
+    /// Bajo presión de RAM (p. ej. > 185 MB con YouTube activo), descarta la pestaña
+    /// inactiva elegible más antigua para acercar el consumo total a ≤ 200 MB.
+    pub fn enforce_ram_pressure_discard(&mut self) -> Vec<String> {
+        let active = self.active_tab.clone();
+        let oldest_idx = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| is_discard_eligible(t, active.as_deref()))
+            .min_by_key(|(_, t)| t.last_active_unix)
+            .map(|(i, _)| i);
+        let Some(idx) = oldest_idx else {
+            return Vec::new();
+        };
+        let tab = &mut self.tabs[idx];
+        tab.sleeping = true;
+        tab.lifecycle = TabLifecycle::Discarded;
+        vec![tab.id.clone()]
+    }
+
     /// Devuelve `(vivas, congeladas, descartadas)` sobre todas las pestañas.
     pub fn lifecycle_counts(&self) -> (usize, usize, usize) {
         let mut live = 0;
@@ -472,6 +507,131 @@ impl AppState {
 
     pub fn snapshot(&self) -> Vec<TabView> {
         self.tabs.iter().map(TabView::from).collect()
+    }
+}
+
+/// Parsea un timestamp de YouTube (`"90"`, `"1m30s"`, `"1h2m3s"`) a segundos.
+fn parse_yt_seconds(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.trim_end_matches('s').parse::<u64>() {
+        return Some(secs);
+    }
+    let mut total = 0u64;
+    let mut num = 0u64;
+    let mut saw_unit = false;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.saturating_mul(10).saturating_add(u64::from(d));
+        } else {
+            match ch {
+                'h' => {
+                    total = total.saturating_add(num.saturating_mul(3600));
+                    saw_unit = true;
+                }
+                'm' => {
+                    total = total.saturating_add(num.saturating_mul(60));
+                    saw_unit = true;
+                }
+                's' => {
+                    total = total.saturating_add(num);
+                    saw_unit = true;
+                }
+                _ => return None,
+            }
+            num = 0;
+        }
+    }
+    if saw_unit {
+        Some(total.saturating_add(num))
+    } else {
+        None
+    }
+}
+
+fn valid_yt_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 20
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extrae `(video_id, start_secs)` de URLs de YouTube (`watch?v=`, `youtu.be/`, `embed/`).
+pub fn extract_youtube_video_id(url: &str) -> Option<(String, Option<u64>)> {
+    let (_, rest) = url.split_once("://")?;
+    let (authority, path_and_query) = match rest.split_once('/') {
+        Some((a, pq)) => (a, pq),
+        None => return None,
+    };
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q.split('#').next().unwrap_or("")),
+        None => (path_and_query.split('#').next().unwrap_or(""), ""),
+    };
+
+    let mut start_secs = None;
+    let mut query_v = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "v" && valid_yt_id(v) {
+                query_v = Some(v.to_string());
+            } else if k == "t" || k == "start" {
+                start_secs = parse_yt_seconds(v);
+            }
+        }
+    }
+
+    if host == "youtu.be" {
+        let id = path.split('/').next().unwrap_or("");
+        return valid_yt_id(id).then(|| (id.to_string(), start_secs));
+    }
+    if host.ends_with("youtube.com") || host.ends_with("youtube-nocookie.com") {
+        if path == "watch" {
+            return query_v.map(|id| (id, start_secs));
+        }
+        if let Some(id) = path.strip_prefix("embed/") {
+            let id = id.split('/').next().unwrap_or("");
+            return valid_yt_id(id).then(|| (id.to_string(), start_secs));
+        }
+        if let Some(id) = path.strip_prefix("shorts/") {
+            let id = id.split('/').next().unwrap_or("");
+            return valid_yt_id(id).then(|| (id.to_string(), start_secs));
+        }
+    }
+    None
+}
+
+/// Indica si la URL actual está usando el reproductor aislado **Modo Cine 200M**.
+pub fn is_youtube_cine_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("youtube-nocookie.com/embed/")
+}
+
+/// Alterna entre la página completa de YouTube y **Modo Cine 200M** (embed aislado
+/// sin SPA Polymer ni barras laterales, preservando calidad máxima y timestamp).
+pub fn toggle_youtube_cine_url(url: &str) -> Option<String> {
+    let (id, start) = extract_youtube_video_id(url)?;
+    if is_youtube_cine_url(url) {
+        let mut watch = format!("https://www.youtube.com/watch?v={id}");
+        if let Some(secs) = start.filter(|&s| s > 0) {
+            watch.push_str(&format!("&t={secs}s"));
+        }
+        Some(watch)
+    } else {
+        let mut embed = format!(
+            "https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0&modestbranding=1"
+        );
+        if let Some(secs) = start.filter(|&s| s > 0) {
+            embed.push_str(&format!("&start={secs}"));
+        }
+        Some(embed)
     }
 }
 
@@ -587,5 +747,31 @@ mod tests {
         let slept = st.sleep_inactive(500);
         assert!(slept.is_empty(), "fijada/audio/form no deben descartarse: {slept:?}");
         assert_eq!(st.active_tab_id(), Some(t5.id.as_str()));
+    }
+
+    #[test]
+    fn youtube_cine_200m_extrae_y_alterna_urls() {
+        let watch = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1m30s";
+        let (id, t) = extract_youtube_video_id(watch).expect("watch");
+        assert_eq!(id, "dQw4w9WgXcQ");
+        assert_eq!(t, Some(90));
+        assert!(!is_youtube_cine_url(watch));
+
+        let cine = toggle_youtube_cine_url(watch).expect("toggle to cine");
+        assert_eq!(
+            cine,
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1&rel=0&modestbranding=1&start=90"
+        );
+        assert!(is_youtube_cine_url(&cine));
+
+        let back = toggle_youtube_cine_url(&cine).expect("toggle back");
+        assert_eq!(back, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90s");
+
+        let short = "https://youtu.be/abcDEF12345?t=42";
+        assert_eq!(
+            extract_youtube_video_id(short),
+            Some(("abcDEF12345".to_string(), Some(42)))
+        );
+        assert!(extract_youtube_video_id("https://github.com/rust-lang").is_none());
     }
 }

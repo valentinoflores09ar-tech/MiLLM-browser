@@ -275,8 +275,12 @@
             <span>Escudo Anti-Ads y Trackers en capa de red (bloquea 60+ redes publicitarias antes de descargar)</span>
           </label>
           <label class="inline-check">
-            <input id="chkYoutubeH264" type="checkbox" checked />
-            <span>Priorizar H.264 en YouTube (bloquea VP9/AV1 y desactiva #cinematics para aliviar CPU)</span>
+            <input id="chkYoutubeLite" type="checkbox" checked />
+            <span>YouTube Ultra-Liviano (oculta #cinematics, previews animados y Shorts para bajar RAM)</span>
+          </label>
+          <label class="inline-check">
+            <input id="chkYoutubeH264" type="checkbox" />
+            <span>Limitar YouTube a H.264 (máx. 1080p, menor CPU; desactivado permite 1440p/4K)</span>
           </label>
         </div>
 
@@ -481,13 +485,55 @@
       <div class="stab-pane hidden" data-pane="backup">
         <div class="card">
           <div class="card-head">
-            <strong>Exportar respaldo cifrado</strong>
-            <span class="muted small">AES-256-GCM + Argon2id</span>
+            <strong>Fase 2.1 · Migrar datos desde otros navegadores</strong>
+            <button id="btnDetectBrowsers" class="btn-mini primary-mini" type="button">Detectar navegadores</button>
+          </div>
+          <p class="settings-note muted small">
+            Chrome, Edge, Brave, Opera y Vivaldi: importa marcadores e historial (para cookies protegidas por App-Bound v20 usá un archivo Netscape <code>.txt</code> o JSON abajo). Firefox: importa también cookies locales de <code>cookies.sqlite</code>.
+          </p>
+          <div class="ai-toggles">
+            <label class="inline-check small"><input id="chkMigBookmarks" type="checkbox" checked /><span>Marcadores</span></label>
+            <label class="inline-check small"><input id="chkMigHistory" type="checkbox" checked /><span>Historial</span></label>
+            <label class="inline-check small"><input id="chkMigCookies" type="checkbox" checked /><span>Cookies (Firefox)</span></label>
+          </div>
+          <div id="detectedBrowsersList" class="history-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <strong>Importar / Exportar Cookies (Netscape .txt, JSON o cifrado .enc)</strong>
+            <span class="muted small">100% local · AES-256-GCM</span>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>Ruta archivo cookies (.txt / .json / .millm-cookies.enc)</span><input id="cookiesImportPath" type="text" placeholder="C:\ruta\cookies.txt" /></label>
+            <label class="field"><span>Frase secreta (solo si es .enc)</span><input id="cookiesImportPass" type="password" autocomplete="off" /></label>
+          </div>
+          <div class="row-actions">
+            <button id="btnCookiesImport" class="btn primary" type="button">Importar cookies</button>
+          </div>
+          <div class="form-grid" style="margin-top:10px">
+            <label class="field"><span>Ruta de exportación (.millm-cookies.enc)</span><input id="cookiesExportPath" type="text" placeholder="Vacío = carpeta de datos automática" /></label>
+            <label class="field"><span>Frase secreta (mín. 6 caracteres)</span><input id="cookiesExportPass" type="password" autocomplete="off" /></label>
+          </div>
+          <div class="row-actions">
+            <button id="btnCookiesExport" class="btn" type="button">Exportar cookies cifradas</button>
+          </div>
+          <p id="migrationMsg" class="module-msg" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <strong>Exportar respaldo cifrado completo</strong>
+            <span class="muted small">AES-256-GCM + Argon2id (formato v2)</span>
           </div>
           <div class="form-grid">
             <label class="field"><span>Ruta de salida</span><input id="backupExportPath" type="text" placeholder="Vacío = carpeta de datos automática" /></label>
             <label class="field"><span>Frase secreta (mín. 6 caracteres)</span><input id="backupExportPass" type="password" autocomplete="off" /></label>
           </div>
+          <label class="inline-check">
+            <input id="chkBackupIncludeCookies" type="checkbox" checked />
+            <span>Incluir cookies activas de WebView2 en el respaldo cifrado</span>
+          </label>
           <div class="row-actions">
             <button id="btnBackupExport" class="btn primary" type="button">Exportar respaldo</button>
           </div>

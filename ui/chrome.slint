@@ -1,0 +1,847 @@
+import "../assets/fonts/Lato-Regular.ttf";
+
+export struct SlintTab {
+    id: string,
+    title: string,
+    active: bool,
+    pinned: bool,
+    discarded: bool,
+    frozen: bool,
+    has-audio: bool,
+    is-private: bool,
+}
+
+export struct SlintBookmark {
+    title: string,
+    url: string,
+}
+
+export struct SlintShortcut {
+    label: string,
+    url: string,
+    badge: string,
+    accent: color,
+}
+
+component NavIconBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> active: false;
+    in property <bool> accent-orange: false;
+    in property <length> btn-width: 28px;
+    callback clicked();
+
+    width: btn-width;
+    height: 28px;
+    border-radius: 6px;
+    background: active
+        ? (accent-orange ? #3a1d14 : #13313a)
+        : (ta.has-hover ? #1d2638 : transparent);
+    border-width: active ? 1px : 0px;
+    border-color: accent-orange ? #ff6a3d : #33d6e6;
+
+    Text {
+        text: label;
+        color: active ? (accent-orange ? #ff9e7e : #6be7f2) : (ta.has-hover ? #f4f7fb : #b8c4d9);
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PillBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> bg: #141b29;
+    in property <color> bg-hover: #1e283c;
+    in property <color> fg: #dbe4f3;
+    in property <color> border-col: #263147;
+    in property <length> h-pad: 9px;
+    in property <length> btn-height: 26px;
+    in property <length> fsize: 11px;
+    callback clicked();
+
+    height: btn-height;
+    min-width: txt.preferred-width + h-pad * 2;
+    border-radius: 6px;
+    background: active ? #143640 : (ta.has-hover ? bg-hover : bg);
+    border-width: 1px;
+    border-color: active ? #33d6e6 : border-col;
+
+    txt := Text {
+        text: label;
+        color: active ? #7beaf5 : fg;
+        font-size: fsize;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ChromeWindow inherits Window {
+    title: "MiLLM Browser";
+    default-font-family: "Lato";
+    background: #090b10;
+    no-frame: false;
+
+    // Estado sincronizado desde Rust
+    in property <[SlintTab]> tabs: [];
+    in property <[SlintBookmark]> bookmarks: [];
+    in property <[SlintShortcut]> shortcuts: [];
+    in-out property <string> omnibox-text: "";
+    in-out property <string> hero-search-text: "";
+    in property <bool> is-https: false;
+    in property <bool> showing-web: false;
+    in property <bool> panel-open: false;
+    in property <bool> bookmarks-visible: false;
+    in property <bool> private-mode: false;
+    in property <string> engine-short: "G";
+    in property <string> engine-name: "Google";
+    in property <string> engine-id: "google";
+    in property <string> ram-text: "RAM 12 MB";
+    in property <int> ram-level: 0; // 0 = ok (<180 MB), 1 = warn (180-215), 2 = high (>215)
+    in property <string> shield-text: "70";
+    in property <bool> youtube-available: false;
+    in property <bool> youtube-cine-active: false;
+    in property <string> zoom-text: "";
+    in property <string> toast-text: "";
+    in property <bool> toast-error: false;
+    in property <string> brand-title: "MiLLM Browser";
+
+    out property <length> chrome-top-height: bookmarks-visible ? 106px : 78px;
+
+    // Callbacks hacia Rust
+    callback activate-tab(string);
+    callback close-tab(string);
+    callback toggle-pin-tab(string);
+    callback new-tab();
+    callback navigate(string);
+    callback go-back();
+    callback go-forward();
+    callback reload-page();
+    callback go-home();
+    callback cycle-engine();
+    callback select-engine(string);
+    callback toggle-bookmark();
+    callback remove-bookmark(string);
+    callback toggle-private();
+    callback toggle-youtube-cine();
+    callback trim-memory();
+    callback reopen-closed-tab();
+    callback zoom-reset();
+    callback open-panel(string, string); // panel: "ai" | "settings" | "console", tab: "" | "privacy" | "modules" | "backup"
+    callback dismiss-toast();
+
+    public function focus-omnibox() {
+        omnibox-input.focus();
+        omnibox-input.select-all();
+    }
+
+    public function focus-hero() {
+        hero-input.focus();
+    }
+
+    // ---------- Barra superior nativa (Slint software renderer) ----------
+    VerticalLayout {
+        alignment: start;
+        spacing: 0px;
+
+        // 1) Tira de pestañas (34px)
+        Rectangle {
+            height: 34px;
+            background: #0b0e16;
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 4px;
+                padding-bottom: 0px;
+                spacing: 4px;
+                alignment: start;
+
+                for tab in root.tabs : Rectangle {
+                    height: 30px;
+                    min-width: 110px;
+                    max-width: 220px;
+                    horizontal-stretch: 1;
+                    border-top-left-radius: 7px;
+                    border-top-right-radius: 7px;
+                    background: tab.active
+                        ? #161d2c
+                        : (tab-ta.has-hover ? #121826 : #0e131e);
+                    border-width: tab.active ? 1px : 0px;
+                    border-color: tab.is-private ? #ff6a3d : #2b3852;
+
+                    tab-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.activate-tab(tab.id); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 4px;
+                        spacing: 5px;
+                        alignment: start;
+
+                        // Indicador de estado
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            y: 11px;
+                            border-radius: 4px;
+                            background: tab.pinned ? #ff6a3d
+                                : tab.is-private ? #ff9e7e
+                                : tab.discarded ? #4c5b75
+                                : tab.frozen ? #2d8d99
+                                : tab.active ? #33d6e6
+                                : #64748b;
+                        }
+
+                        if tab.discarded : Text {
+                            text: "0M";
+                            color: #6b7c96;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+
+                        if !tab.discarded && tab.has-audio : Text {
+                            text: "♪";
+                            color: #33d6e6;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: tab.title;
+                            color: tab.active ? #f4f7fb : (tab.discarded ? #7d8ca5 : #b9c5d8);
+                            font-size: 12px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        // Botón fijar
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            y: 6px;
+                            border-radius: 4px;
+                            background: pin-ta.has-hover ? #243047 : transparent;
+
+                            Text {
+                                text: tab.pinned ? "●" : "○";
+                                color: tab.pinned ? #ff6a3d : #71819b;
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            pin-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-pin-tab(tab.id); }
+                            }
+                        }
+
+                        // Botón cerrar
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            y: 6px;
+                            border-radius: 4px;
+                            background: close-ta.has-hover ? #452227 : transparent;
+
+                            Text {
+                                text: "×";
+                                color: close-ta.has-hover ? #ff9e9e : #8fa0b8;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-tab(tab.id); }
+                            }
+                        }
+                    }
+                }
+
+                // Botón Nueva Pestaña (+)
+                Rectangle {
+                    width: 28px;
+                    height: 26px;
+                    y: 2px;
+                    border-radius: 6px;
+                    background: new-ta.has-hover ? #1d2638 : transparent;
+
+                    Text {
+                        text: "+";
+                        color: #cbd5e1;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    new-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.new-tab(); }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 0.01; }
+            }
+        }
+
+        // 2) Barra de navegación y controles (44px)
+        Rectangle {
+            height: 44px;
+            background: #111622;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                width: parent.width;
+                background: #222b3d;
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 5px;
+                alignment: start;
+
+                NavIconBtn { label: "←"; clicked => { root.go-back(); } }
+                NavIconBtn { label: "→"; clicked => { root.go-forward(); } }
+                NavIconBtn { label: "↻"; clicked => { root.reload-page(); } }
+                NavIconBtn { label: "⌂"; clicked => { root.go-home(); } }
+
+                // Omnibox nativo
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 180px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: #090c14;
+                    border-width: 1px;
+                    border-color: omnibox-input.has-focus ? #33d6e6 : #243047;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 4px;
+                        spacing: 4px;
+
+                        Text {
+                            text: root.is-https ? "●" : "⌕";
+                            color: root.is-https ? #34d399 : #7c8da6;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+
+                            if root.omnibox-text == "" : Text {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Buscar en " + root.engine-name + " o escribir URL...";
+                                color: #586882;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            omnibox-input := TextInput {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> root.omnibox-text;
+                                color: #f4f7fb;
+                                selection-background-color: #1f5f70;
+                                selection-foreground-color: #ffffff;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accepted => {
+                                    root.navigate(self.text);
+                                }
+                            }
+                        }
+
+                        if root.zoom-text != "" : PillBtn {
+                            label: root.zoom-text;
+                            btn-height: 22px;
+                            y: 4px;
+                            fsize: 10px;
+                            h-pad: 6px;
+                            clicked => { root.zoom-reset(); }
+                        }
+
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            y: 4px;
+                            border-radius: 4px;
+                            background: bm-ta.has-hover ? #1a2335 : transparent;
+
+                            Text {
+                                text: "★";
+                                color: #94a3b8;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            bm-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-bookmark(); }
+                            }
+                        }
+
+                        PillBtn {
+                            label: root.engine-short;
+                            btn-height: 22px;
+                            y: 4px;
+                            fsize: 10px;
+                            h-pad: 7px;
+                            clicked => { root.cycle-engine(); }
+                        }
+
+                        PillBtn {
+                            label: "→";
+                            btn-height: 22px;
+                            y: 4px;
+                            fsize: 12px;
+                            h-pad: 7px;
+                            bg: #16303c;
+                            bg-hover: #1f4859;
+                            fg: #7beaf5;
+                            border-col: #255a6b;
+                            clicked => { root.navigate(root.omnibox-text); }
+                        }
+                    }
+                }
+
+                // Botón contextual YouTube Modo Cine 200M
+                if root.youtube-available : PillBtn {
+                    label: root.youtube-cine-active ? "YT Normal" : "Cine 200M";
+                    active: root.youtube-cine-active;
+                    btn-height: 28px;
+                    bg: #2a1820;
+                    bg-hover: #3f202c;
+                    fg: #ff9ec2;
+                    border-col: #632f42;
+                    clicked => { root.toggle-youtube-cine(); }
+                }
+
+                // Medidor real de RAM (Rust + WebView2)
+                PillBtn {
+                    label: root.ram-text;
+                    btn-height: 28px;
+                    fsize: 11px;
+                    h-pad: 8px;
+                    bg: root.ram-level == 2 ? #35181d : (root.ram-level == 1 ? #2d2514 : #102420);
+                    bg-hover: root.ram-level == 2 ? #4b2027 : (root.ram-level == 1 ? #3f331a : #173630);
+                    fg: root.ram-level == 2 ? #ff9e9e : (root.ram-level == 1 ? #fcd34d : #6ee7b7);
+                    border-col: root.ram-level == 2 ? #7f2d3a : (root.ram-level == 1 ? #6b531c : #1d574a);
+                    clicked => { root.trim-memory(); }
+                }
+
+                PillBtn {
+                    label: "IA";
+                    btn-height: 28px;
+                    clicked => { root.open-panel("ai", ""); }
+                }
+
+                PillBtn {
+                    label: "Cookies";
+                    btn-height: 28px;
+                    clicked => { root.open-panel("settings", "backup"); }
+                }
+
+                NavIconBtn {
+                    label: root.private-mode ? "P" : "○";
+                    active: root.private-mode;
+                    accent-orange: true;
+                    clicked => { root.toggle-private(); }
+                }
+
+                PillBtn {
+                    label: root.shield-text;
+                    btn-height: 28px;
+                    fsize: 10px;
+                    h-pad: 7px;
+                    fg: #67e8f9;
+                    border-col: #1f4d59;
+                    clicked => { root.open-panel("console", ""); }
+                }
+
+                NavIconBtn { label: "≡"; clicked => { root.open-panel("settings", "privacy"); } }
+            }
+        }
+
+        // 3) Barra de marcadores (28px, opcional)
+        if root.bookmarks-visible : Rectangle {
+            height: 28px;
+            background: #0d121c;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                width: parent.width;
+                background: #1f2839;
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 6px;
+                alignment: start;
+
+                for bm in root.bookmarks : Rectangle {
+                    height: 21px;
+                    min-width: bm-lbl.preferred-width + 28px;
+                    max-width: 180px;
+                    border-radius: 5px;
+                    background: bmo-ta.has-hover ? #1a2436 : #121a28;
+                    border-width: 1px;
+                    border-color: #202b40;
+
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 4px;
+                        spacing: 4px;
+
+                        bm-lbl := Text {
+                            text: bm.title;
+                            color: #cbd5e1;
+                            font-size: 11px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            y: 3px;
+                            Text {
+                                text: "×";
+                                color: bmr-ta.has-hover ? #ff9e9e : #6b7a93;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            bmr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.remove-bookmark(bm.url); }
+                            }
+                        }
+                    }
+
+                    bmo-ta := TouchArea {
+                        x: 0;
+                        width: parent.width - 18px;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.navigate(bm.url); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- Pantalla de Inicio nativa (0 MB WebView2) ----------
+    if !root.showing-web && !root.panel-open : Rectangle {
+        y: root.chrome-top-height;
+        width: parent.width;
+        height: parent.height - root.chrome-top-height;
+        background: #090b10;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 18px;
+            padding-left: 32px;
+            padding-right: 32px;
+
+            // Logo + título
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 12px;
+                    background: #10242d;
+                    border-width: 1px;
+                    border-color: #33d6e6;
+
+                    Text {
+                        text: "M";
+                        color: #33d6e6;
+                        font-size: 24px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.brand-title;
+                        color: #f4f7fb;
+                        font-size: 28px;
+                    }
+
+                    Text {
+                        text: "UI nativa Slint · 0 MB WebView2 al arrancar · Objetivo ≤ 200 MB en YouTube";
+                        color: #7c8da6;
+                        font-size: 12px;
+                    }
+                }
+            }
+
+            // Caja de búsqueda Hero
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: Math.min(640px, root.width - 80px);
+                    height: 44px;
+                    border-radius: 12px;
+                    background: #111622;
+                    border-width: 1px;
+                    border-color: hero-input.has-focus ? #33d6e6 : #243047;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 6px;
+                        spacing: 8px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+
+                            if root.hero-search-text == "" : Text {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Buscá en " + root.engine-name + " o escribí una dirección web...";
+                                color: #5d6e8a;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            hero-input := TextInput {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> root.hero-search-text;
+                                color: #f4f7fb;
+                                selection-background-color: #1f5f70;
+                                selection-foreground-color: #ffffff;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accepted => {
+                                    if self.text != "" {
+                                        root.navigate(self.text);
+                                        self.text = "";
+                                    }
+                                }
+                            }
+                        }
+
+                        PillBtn {
+                            label: "Buscar";
+                            btn-height: 32px;
+                            y: 6px;
+                            fsize: 12px;
+                            h-pad: 14px;
+                            bg: #153c48;
+                            bg-hover: #1c5060;
+                            fg: #7beaf5;
+                            border-col: #33d6e6;
+                            clicked => {
+                                if root.hero-search-text != "" {
+                                    root.navigate(root.hero-search-text);
+                                    root.hero-search-text = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Selector de buscador
+            HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+
+                PillBtn { label: "Google"; active: root.engine-id == "google"; clicked => { root.select-engine("google"); } }
+                PillBtn { label: "YouTube"; active: root.engine-id == "youtube"; clicked => { root.select-engine("youtube"); } }
+                PillBtn { label: "DuckDuckGo"; active: root.engine-id == "duckduckgo"; clicked => { root.select-engine("duckduckgo"); } }
+                PillBtn { label: "GitHub"; active: root.engine-id == "github"; clicked => { root.select-engine("github"); } }
+                PillBtn { label: "Wikipedia"; active: root.engine-id == "wikipedia"; clicked => { root.select-engine("wikipedia"); } }
+                PillBtn { label: "Bing"; active: root.engine-id == "bing"; clicked => { root.select-engine("bing"); } }
+            }
+
+            // Accesos rápidos
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+
+                for sc in root.shortcuts : Rectangle {
+                    width: 108px;
+                    height: 82px;
+                    border-radius: 12px;
+                    background: sc-ta.has-hover ? #182132 : #101521;
+                    border-width: 1px;
+                    border-color: sc-ta.has-hover ? #33d6e6 : #1f2839;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 34px;
+                                height: 34px;
+                                border-radius: 9px;
+                                background: #161f30;
+                                Text {
+                                    text: sc.badge;
+                                    color: sc.accent;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: sc.label;
+                            color: #dbe4f3;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    sc-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.navigate(sc.url); }
+                    }
+                }
+            }
+
+            // Acciones rápidas (conservan todos los controles de Fase 1 + Fase 2.1)
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+
+                PillBtn {
+                    label: "IA · Lienzo";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    bg: #142a33;
+                    fg: #7beaf5;
+                    border-col: #2c6e7e;
+                    clicked => { root.open-panel("ai", ""); }
+                }
+                PillBtn {
+                    label: "Migrar Datos y Cookies";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    bg: #261a14;
+                    fg: #ffb08c;
+                    border-col: #6e3c28;
+                    clicked => { root.open-panel("settings", "backup"); }
+                }
+                PillBtn {
+                    label: "Modo Eco / 200 MB";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    clicked => { root.open-panel("settings", "privacy"); }
+                }
+                PillBtn {
+                    label: "Módulos";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    clicked => { root.open-panel("settings", "modules"); }
+                }
+                PillBtn {
+                    label: "Reabrir pestaña";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    clicked => { root.reopen-closed-tab(); }
+                }
+                PillBtn {
+                    label: "Consola";
+                    btn-height: 30px;
+                    h-pad: 12px;
+                    clicked => { root.open-panel("console", ""); }
+                }
+            }
+        }
+    }
+
+    // ---------- Toast nativo (esquina inferior derecha) ----------
+    if root.toast-text != "" : Rectangle {
+        x: Math.max(16px, parent.width - toast-inner.preferred-width - 42px);
+        y: parent.height - 48px;
+        width: Math.min(parent.width - 32px, toast-inner.preferred-width + 28px);
+        height: 34px;
+        border-radius: 8px;
+        background: root.toast-error ? #3b171b : #122830;
+        border-width: 1px;
+        border-color: root.toast-error ? #b93847 : #2d7a89;
+
+        toast-inner := HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 10px;
+
+            Text {
+                text: root.toast-text;
+                color: root.toast-error ? #fecaca : #cffafe;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: "×";
+                color: #cbd5e1;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+        }
+
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.dismiss-toast(); }
+        }
+    }
+}

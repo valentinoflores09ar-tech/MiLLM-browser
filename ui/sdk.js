@@ -12,7 +12,7 @@
 
   var bootCfg = (window.__MILLM_BOOT_CFG && typeof window.__MILLM_BOOT_CFG === "object")
     ? window.__MILLM_BOOT_CFG
-    : { eco_gpu: true, rules: [] };
+    : { eco_gpu: true, youtube_h264: false, youtube_lite: true, rules: [] };
   try { delete window.__MILLM_BOOT_CFG; } catch (_) {}
 
   var pending = Object.create(null);
@@ -65,12 +65,8 @@
     }
   }
 
-  // ---------------- Eco GPU (YouTube H.264 QuickSync + sin Ambient Canvas 60fps) ----------------
+  // ---------------- YouTube Ultra-Liviano (default ON) + H.264 opcional (default OFF para 1440p/4K) ----------------
   (function applyEcoGpuOptimizations() {
-    var forceH264 = (typeof bootCfg.youtube_h264 === "boolean")
-      ? bootCfg.youtube_h264
-      : Boolean(bootCfg && bootCfg.eco_gpu);
-    if (!forceH264) return;
     var host = String(location.hostname || "").toLowerCase();
     var isYouTube =
       host === "youtube.com" ||
@@ -79,33 +75,41 @@
       host.endsWith(".youtube-nocookie.com");
     if (!isYouTube) return;
 
-    function isHeavySoftwareCodec(mime) {
-      var m = String(mime || "").toLowerCase();
-      return m.indexOf("av01") !== -1 || m.indexOf("vp09") !== -1 || m.indexOf("vp9") !== -1;
+    var ytLite = (typeof bootCfg.youtube_lite === "boolean") ? bootCfg.youtube_lite : true;
+    var forceH264 = (typeof bootCfg.youtube_h264 === "boolean") ? bootCfg.youtube_h264 : false;
+
+    if (forceH264) {
+      function isHeavySoftwareCodec(mime) {
+        var m = String(mime || "").toLowerCase();
+        return m.indexOf("av01") !== -1 || m.indexOf("vp09") !== -1 || m.indexOf("vp9") !== -1;
+      }
+      try {
+        if (window.MediaSource && typeof window.MediaSource.isTypeSupported === "function") {
+          var origMse = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+          window.MediaSource.isTypeSupported = function (mime) {
+            if (isHeavySoftwareCodec(mime)) return false;
+            return origMse(mime);
+          };
+        }
+        if (window.HTMLMediaElement && window.HTMLMediaElement.prototype && typeof window.HTMLMediaElement.prototype.canPlayType === "function") {
+          var origCanPlay = window.HTMLMediaElement.prototype.canPlayType;
+          window.HTMLMediaElement.prototype.canPlayType = function (mime) {
+            if (isHeavySoftwareCodec(mime)) return "";
+            return origCanPlay.call(this, mime);
+          };
+        }
+      } catch (_) {}
     }
 
-    try {
-      if (window.MediaSource && typeof window.MediaSource.isTypeSupported === "function") {
-        var origMse = window.MediaSource.isTypeSupported.bind(window.MediaSource);
-        window.MediaSource.isTypeSupported = function (mime) {
-          if (isHeavySoftwareCodec(mime)) return false;
-          return origMse(mime);
-        };
-      }
-      if (window.HTMLMediaElement && window.HTMLMediaElement.prototype && typeof window.HTMLMediaElement.prototype.canPlayType === "function") {
-        var origCanPlay = window.HTMLMediaElement.prototype.canPlayType;
-        window.HTMLMediaElement.prototype.canPlayType = function (mime) {
-          if (isHeavySoftwareCodec(mime)) return "";
-          return origCanPlay.call(this, mime);
-        };
-      }
-    } catch (_) {}
-
-    // Desactiva el canvas difuminado 60fps (#cinematics Ambient Mode) que satura iGPUs integradas.
-    injectCss(
-      "#cinematics, #cinematics canvas, ytd-watch-flexy #cinematics, #cinematics-container { display: none !important; visibility: hidden !important; }",
-      "eco-youtube"
-    );
+    if (ytLite) {
+      // Quita ambient canvas (#cinematics 60fps), hover video previews y estanterías Shorts para ahorrar RAM/GPU.
+      injectCss(
+        "#cinematics, #cinematics canvas, ytd-watch-flexy #cinematics, #cinematics-container, " +
+        "ytd-moving-thumbnail-renderer, #mouseover-overlay, #hover-overlays, " +
+        "ytd-rich-shelf-renderer[is-shorts], ytd-reel-shelf-renderer { display: none !important; visibility: hidden !important; }",
+        "eco-youtube"
+      );
+    }
   })();
 
   // ---------------- Escudo Nativo JS (fetch / XHR / sendBeacon en modo QUIC) ----------------

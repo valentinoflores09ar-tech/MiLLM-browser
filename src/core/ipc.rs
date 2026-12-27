@@ -12,11 +12,16 @@ use crate::core::console::{Console, LogEntry};
 use crate::modules::manager::{ModuleView, WidgetView};
 use crate::sandbox::{SandboxRunReport, WasmModuleView};
 use crate::storage::backup::BackupSummary;
+use crate::storage::migration::DetectedBrowser;
 use crate::telemetry::{FeedbackLink, TelemetryStatus};
 use crate::vault::{QuickAiStatusView, VaultStatusView};
 
 fn default_true() -> bool {
     true
+}
+
+fn default_false() -> bool {
+    false
 }
 
 /// Mensajes que la interfaz del Chrome envía al núcleo.
@@ -53,6 +58,8 @@ pub enum UiMessage {
         limit: usize,
     },
     TrimMemoryNow,
+    ToggleYoutubeCine,
+    ClosePanel,
     Navigate {
         url: String,
     },
@@ -103,8 +110,10 @@ pub enum UiMessage {
         gpu_mode: String,
         network_mode: String,
         builtin_shield: bool,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_false")]
         youtube_h264: bool,
+        #[serde(default = "default_true")]
+        youtube_lite: bool,
         #[serde(default)]
         max_live_tabs: Option<usize>,
     },
@@ -189,12 +198,33 @@ pub enum UiMessage {
         canvas_json: String,
     },
     CanvasReset,
-    // --- Backup cifrado del perfil (Fase 4) ---
+    // --- Backup cifrado del perfil (Fase 4) y Migración de datos/cookies (Fase 2.1) ---
     BackupExport {
         path: String,
         passphrase: String,
+        #[serde(default)]
+        include_cookies: bool,
     },
     BackupImport {
+        path: String,
+        passphrase: String,
+    },
+    DetectBrowsers,
+    ImportFromBrowser {
+        browser_id: String,
+        #[serde(default = "default_true")]
+        bookmarks: bool,
+        #[serde(default = "default_true")]
+        history: bool,
+        #[serde(default)]
+        cookies: bool,
+    },
+    ImportCookiesFile {
+        path: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    ExportCookiesEncrypted {
         path: String,
         passphrase: String,
     },
@@ -275,6 +305,7 @@ pub struct PerfSettingsView {
     pub network_mode: String,
     pub builtin_shield: bool,
     pub youtube_h264: bool,
+    pub youtube_lite: bool,
     pub max_live_tabs: usize,
     pub restart_needed: bool,
 }
@@ -378,6 +409,21 @@ pub enum CoreEvent {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<Box<BackupSummary>>,
+    },
+    OpenPanel {
+        panel: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
+    DetectedBrowsers {
+        browsers: Vec<DetectedBrowser>,
+    },
+    MigrationStatus {
+        ok: bool,
+        message: String,
+        bookmarks: usize,
+        history: usize,
+        cookies: usize,
     },
     WasmSnapshot {
         modules: Vec<WasmModuleView>,

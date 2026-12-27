@@ -1,4 +1,14 @@
 fn main() {
+    println!("cargo:rerun-if-changed=ui/chrome.slint");
+    println!("cargo:rerun-if-changed=assets/fonts/Lato-Regular.ttf");
+
+    let config = slint_build::CompilerConfiguration::new()
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
+    if let Err(err) = slint_build::compile_with_config("ui/chrome.slint", config) {
+        eprintln!("Error compilando ui/chrome.slint: {err}");
+        std::process::exit(1);
+    }
+
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/millm-browser.ico");
