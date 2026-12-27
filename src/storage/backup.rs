@@ -363,6 +363,7 @@ mod tests {
                 id: "../escape".to_string(),
                 manifest_json: "{}".to_string(),
             }],
+            cookies: Vec::new(),
         };
         let env = encrypt_with_passphrase(
             "clave-backup",

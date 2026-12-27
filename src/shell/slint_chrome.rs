@@ -161,11 +161,11 @@ fn platform_get_clipboard() -> Option<String> {
 
 #[cfg(windows)]
 fn platform_set_clipboard(text: &str) {
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
     const CF_UNICODETEXT: u32 = 13;
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -616,6 +616,7 @@ impl SlintChromeHost {
                     ElementState::Released => {
                         SlintWinEvent::PointerReleased { position, button: btn }
                     }
+                    _ => return None,
                 };
                 self.sw_window.dispatch_event(ev);
                 self.needs_present = true;
