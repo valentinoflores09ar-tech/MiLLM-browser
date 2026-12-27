@@ -567,7 +567,8 @@ export component ChromeWindow inherits Window {
     }
 
     // ---------- Pantalla de Inicio nativa (0 MB WebView2) ----------
-    if !root.showing-web && !root.panel-open : Rectangle {
+    Rectangle {
+        visible: !root.showing-web && !root.panel-open;
         y: root.chrome-top-height;
         width: parent.width;
         height: parent.height - root.chrome-top-height;
