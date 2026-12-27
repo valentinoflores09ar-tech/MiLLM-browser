@@ -1058,16 +1058,16 @@ impl BrowserShell {
                         || low.starts_with("about:")
                 });
                 if is_error_or_empty {
-                    if let Some(url) = tab_url.filter(|u| is_web_url(u)) {
-                        if let Err(err) = wv.load_url(&url) {
+                    if let Some(url) = tab_url.as_deref().filter(|u| is_web_url(u)) {
+                        if let Err(err) = wv.load_url(url) {
                             self.log_and_push_warn(format!("Reload load_url en {id}: {err}"), now);
                         }
                         return;
                     }
                 }
                 if !win_webview2::reload_webview(wv) {
-                    if let Some(url) = tab_url.filter(|u| is_web_url(u)) {
-                        if let Err(err) = wv.load_url(&url) {
+                    if let Some(url) = tab_url.as_deref().filter(|u| is_web_url(u)) {
+                        if let Err(err) = wv.load_url(url) {
                             self.log_and_push_warn(format!("Reload fallback en {id}: {err}"), now);
                         }
                     }
