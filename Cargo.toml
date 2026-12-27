@@ -1,6 +1,6 @@
 [package]
 name = "millm-browser"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
 description = "MiLLM Browser — UI nativa Slint, WebView2 perezoso (≤200 MB YT), migración de cookies y Lienzo Vivo Multi-IA"
 license = "MIT"

@@ -222,6 +222,7 @@ pub struct SlintChromeHost {
     scale_factor: f64,
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
+    pending_ime_dedup: Option<(Instant, String)>,
     needs_present: bool,
     pub toast_expires_at: Option<Instant>,
 }
@@ -272,6 +273,24 @@ fn default_shortcuts() -> Vec<SlintShortcut> {
     ]
 }
 
+fn should_skip_ime_text(
+    pending: &mut Option<(Instant, String)>,
+    txt: &str,
+    now: Instant,
+) -> bool {
+    if txt.is_empty() || txt.chars().all(|c| c.is_control()) {
+        return true;
+    }
+    if let Some((ts, prev)) = pending.as_ref() {
+        if now.saturating_duration_since(*ts) <= Duration::from_millis(100) && prev == txt {
+            *pending = None;
+            return true;
+        }
+    }
+    *pending = None;
+    false
+}
+
 fn map_tao_key_to_slint(key: &TaoKey<'_>, text: Option<&str>) -> Option<SharedString> {
     match key {
         TaoKey::Backspace => Some(SlintKey::Backspace.into()),
@@ -293,13 +312,15 @@ fn map_tao_key_to_slint(key: &TaoKey<'_>, text: Option<&str>) -> Option<SharedSt
         TaoKey::Alt => Some(SlintKey::Alt.into()),
         TaoKey::Super => Some(SlintKey::Meta.into()),
         TaoKey::Character(s) => {
-            if let Some(t) = text.filter(|t| !t.is_empty()) {
+            if let Some(t) = text.filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_control())) {
                 Some(SharedString::from(t))
             } else {
                 Some(SharedString::from(*s))
             }
         }
-        _ => text.filter(|t| !t.is_empty()).map(SharedString::from),
+        _ => text
+            .filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_control()))
+            .map(SharedString::from),
     }
 }
 
@@ -400,6 +421,7 @@ impl SlintChromeHost {
             scale_factor: scale,
             cursor_pos: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
+            pending_ime_dedup: None,
             needs_present: true,
             toast_expires_at: None,
         })
@@ -679,7 +701,7 @@ impl SlintChromeHost {
                             return Some(SlintAction::Forward);
                         }
                     }
-                    if ctrl {
+                    if ctrl && !alt {
                         if let TaoKey::Character(ch) = key_event.logical_key {
                             let lower = ch.to_ascii_lowercase();
                             if shift && lower == "t" {
@@ -715,6 +737,9 @@ impl SlintChromeHost {
                 if let Some(slint_text) =
                     map_tao_key_to_slint(&key_event.logical_key, key_event.text)
                 {
+                    if pressed && !slint_text.chars().all(|c| c.is_control()) {
+                        self.pending_ime_dedup = Some((Instant::now(), slint_text.to_string()));
+                    }
                     let ev = if !pressed {
                         SlintWinEvent::KeyReleased { text: slint_text }
                     } else if key_event.repeat {
@@ -728,10 +753,16 @@ impl SlintChromeHost {
                 None
             }
             TaoWindowEvent::ReceivedImeText(txt) => {
-                if !txt.is_empty() {
+                let ctrl_only = self.modifiers.control_key() && !self.modifiers.alt_key();
+                if !ctrl_only
+                    && !should_skip_ime_text(&mut self.pending_ime_dedup, txt, Instant::now())
+                {
+                    let shared = SharedString::from(txt.as_str());
                     self.sw_window.dispatch_event(SlintWinEvent::KeyPressed {
-                        text: SharedString::from(txt.as_str()),
+                        text: shared.clone(),
                     });
+                    self.sw_window
+                        .dispatch_event(SlintWinEvent::KeyReleased { text: shared });
                     self.needs_present = true;
                 }
                 None
@@ -851,5 +882,70 @@ impl SlintChromeHost {
         let logical_h = ((f64::from(blit_h)) / self.scale_factor).round().max(1.0) as i32;
         area.set_size_request(logical_w, logical_h);
         area.queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_tao_key_maneja_caracteres_acentos_y_ctrl_sin_controles() {
+        assert_eq!(
+            map_tao_key_to_slint(&TaoKey::Character("h"), Some("h")),
+            Some(SharedString::from("h"))
+        );
+        assert_eq!(
+            map_tao_key_to_slint(&TaoKey::Character("á"), Some("á")),
+            Some(SharedString::from("á"))
+        );
+        // En Windows Ctrl+V llega con text = Some("\u{16}"); no debe pisar "v".
+        assert_eq!(
+            map_tao_key_to_slint(&TaoKey::Character("v"), Some("\u{16}")),
+            Some(SharedString::from("v"))
+        );
+        let space: SharedString = SlintKey::Space.into();
+        assert_eq!(map_tao_key_to_slint(&TaoKey::Space, Some(" ")), Some(space));
+        let bk: SharedString = SlintKey::Backspace.into();
+        assert_eq!(
+            map_tao_key_to_slint(&TaoKey::Backspace, Some("\u{8}")),
+            Some(bk)
+        );
+    }
+
+    #[test]
+    fn should_skip_ime_text_deduplica_wm_char_y_controles() {
+        let t0 = Instant::now();
+        let mut pending = Some((t0, "h".to_string()));
+        assert!(should_skip_ime_text(
+            &mut pending,
+            "h",
+            t0 + Duration::from_millis(5)
+        ));
+        assert!(!should_skip_ime_text(
+            &mut pending,
+            "h",
+            t0 + Duration::from_millis(6)
+        ));
+
+        let mut pending_space = Some((t0, " ".to_string()));
+        assert!(should_skip_ime_text(
+            &mut pending_space,
+            " ",
+            t0 + Duration::from_millis(2)
+        ));
+
+        let mut pending_ctrl: Option<(Instant, String)> = None;
+        assert!(should_skip_ime_text(&mut pending_ctrl, "\u{8}", t0));
+        assert!(should_skip_ime_text(&mut pending_ctrl, "\r", t0));
+        assert!(should_skip_ime_text(&mut pending_ctrl, "\u{16}", t0));
+        assert!(!should_skip_ime_text(&mut pending_ctrl, "😀", t0));
+
+        let mut pending_expired = Some((t0, "a".to_string()));
+        assert!(!should_skip_ime_text(
+            &mut pending_expired,
+            "a",
+            t0 + Duration::from_millis(150)
+        ));
     }
 }
