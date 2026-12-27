@@ -46,7 +46,7 @@ use crate::modules::{self, ModuleHandleCtx, ModuleManager};
 use crate::proxy::rules_engine::{builtin_shield_rules, load_blocklist_file};
 use crate::proxy::{self, ProxyEvent, RulesEngine};
 use crate::sandbox::{self, SandboxRegistry, SandboxRunReport, SandboxVerdict};
-use crate::shell::slint_chrome::{SlintAction, SlintChromeHost};
+use crate::shell::slint_chrome::{self, SlintAction, SlintChromeHost};
 use crate::shell::win_webview2;
 use crate::storage::{backup, migration};
 use crate::storage::db::Db;
@@ -444,7 +444,20 @@ struct BrowserShell {
 }
 
 impl BrowserShell {
+    fn focus_slint_window(&mut self) {
+        slint_chrome::focus_host_window(&self.host.window);
+        self.slint_chrome.notify_host_focused(true);
+    }
+
     fn sync_slint_chrome(&mut self) {
+        self.sync_slint_chrome_inner(false);
+    }
+
+    fn sync_slint_chrome_force(&mut self) {
+        self.sync_slint_chrome_inner(true);
+    }
+
+    fn sync_slint_chrome_inner(&mut self, force_omnibox: bool) {
         let panel_open = self.panel_webview.is_some();
         let active_id = self.state.active_tab_id();
         let showing_web = !panel_open
@@ -454,7 +467,7 @@ impl BrowserShell {
                     .is_some_and(|t| !t.sleeping && is_web_url(&t.url))
             });
         self.slint_chrome
-            .sync_state(&self.state, showing_web, panel_open);
+            .sync_state(&self.state, showing_web, panel_open, force_omnibox);
         self.layout.top = self.slint_chrome.chrome_top_height();
     }
 
@@ -542,6 +555,15 @@ impl BrowserShell {
             let _ = self.trim_all_working_sets();
         }
         self.sync_tab_views();
+        let showing_web = self
+            .state
+            .active_tab_id()
+            .is_some_and(|id| self.tab_views.contains_key(id));
+        if !showing_web {
+            self.focus_slint_window();
+            self.slint_chrome.focus_hero();
+        }
+        self.present_slint(true);
         self.emit_memory_stats(now);
     }
 
@@ -1000,16 +1022,57 @@ impl BrowserShell {
         let Some(id) = tab_id else {
             return;
         };
+        let tab_url = self.state.tab(id).map(|t| t.url.clone());
         let Some(wv) = self.tab_views.get(id) else {
+            if matches!(action, ShellAction::Reload) {
+                if let Some(url) = tab_url.filter(|u| is_web_url(u)) {
+                    self.navigate_tab_webview(id, &url, now);
+                }
+            }
             return;
         };
-        let script = match action {
-            ShellAction::Back => "window.history.back();",
-            ShellAction::Forward => "window.history.forward();",
-            ShellAction::Reload => "window.location.reload();",
-        };
-        if let Err(err) = wv.evaluate_script(script) {
-            self.log_and_push_warn(format!("Acción {:?} en {id}: {err}", action), now);
+        match action {
+            ShellAction::Back => {
+                if !win_webview2::go_back_webview(wv) {
+                    self.log_and_push_warn(
+                        format!("Acción Back en {id}: sin historial previo"),
+                        now,
+                    );
+                }
+            }
+            ShellAction::Forward => {
+                if !win_webview2::go_forward_webview(wv) {
+                    self.log_and_push_warn(
+                        format!("Acción Forward en {id}: sin historial siguiente"),
+                        now,
+                    );
+                }
+            }
+            ShellAction::Reload => {
+                let src = win_webview2::current_url(wv);
+                let is_error_or_empty = src.as_deref().is_none_or(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low.is_empty()
+                        || low.starts_with("chrome-error://")
+                        || low.starts_with("edge://")
+                        || low.starts_with("about:")
+                });
+                if is_error_or_empty {
+                    if let Some(url) = tab_url.filter(|u| is_web_url(u)) {
+                        if let Err(err) = wv.load_url(&url) {
+                            self.log_and_push_warn(format!("Reload load_url en {id}: {err}"), now);
+                        }
+                        return;
+                    }
+                }
+                if !win_webview2::reload_webview(wv) {
+                    if let Some(url) = tab_url.filter(|u| is_web_url(u)) {
+                        if let Err(err) = wv.load_url(&url) {
+                            self.log_and_push_warn(format!("Reload fallback en {id}: {err}"), now);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1077,7 +1140,9 @@ impl BrowserShell {
     fn handle_content_nav(&mut self, ev: ContentNavEvent, now: u64) {
         match ev {
             ContentNavEvent::Navigating { tab_id, url } => {
-                if self.state.set_url(&tab_id, &url, None) {
+                if (is_history_url(&url) || url.starts_with("file://"))
+                    && self.state.set_url(&tab_id, &url, None)
+                {
                     let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                     self.push_event(&snap, now);
                 }
@@ -1087,7 +1152,9 @@ impl BrowserShell {
                 finished,
                 url,
             } => {
-                self.state.set_url(&tab_id, &url, None);
+                if is_history_url(&url) || url.starts_with("file://") {
+                    self.state.set_url(&tab_id, &url, None);
+                }
                 if finished {
                     // Historial SQLite: omitir siempre en modo privado.
                     let is_private = self.state.is_tab_private(&tab_id);
@@ -1133,6 +1200,13 @@ impl BrowserShell {
                 self.sync_window_title();
             }
             ContentNavEvent::TitleChanged { tab_id, title } => {
+                let low = title.trim().to_ascii_lowercase();
+                if low.is_empty()
+                    || low.starts_with("chrome-error://")
+                    || low.starts_with("edge://")
+                {
+                    return;
+                }
                 if self.state.set_title(&tab_id, &title) {
                     let snap = ipc::snapshot_event(&self.state, self.safe_mode);
                     self.push_event(&snap, now);
@@ -1551,7 +1625,17 @@ impl BrowserShell {
                 }
                 if self.state.activate(&id, now) {
                     self.sync_tab_views();
+                    self.sync_slint_chrome_force();
                     self.sync_window_title();
+                    let is_web = self
+                        .state
+                        .tab(&id)
+                        .is_some_and(|t| is_web_url(&t.url));
+                    if !is_web {
+                        self.focus_slint_window();
+                        self.slint_chrome.focus_hero();
+                        self.present_slint(true);
+                    }
                 }
             }
             SlintAction::CloseTab(id) => {
@@ -1565,6 +1649,7 @@ impl BrowserShell {
                         let _ = self.trim_all_working_sets();
                     }
                     self.sync_tab_views();
+                    self.sync_slint_chrome_force();
                     self.sync_window_title();
                     self.emit_memory_stats(now);
                 }
@@ -1593,8 +1678,11 @@ impl BrowserShell {
                 }
                 let _ = self.state.new_tab(crate::core::app_state::NEW_TAB_URL, now);
                 self.sync_tab_views();
+                self.sync_slint_chrome_force();
                 self.sync_window_title();
+                self.focus_slint_window();
                 self.slint_chrome.focus_hero();
+                self.present_slint(true);
             }
             SlintAction::Navigate(raw) => {
                 if self.panel_webview.is_some() {
@@ -1613,7 +1701,7 @@ impl BrowserShell {
                     self.navigate_tab_webview(&tab.id, &target, now);
                 }
                 self.sync_window_title();
-                self.sync_slint_chrome();
+                self.sync_slint_chrome_force();
             }
             SlintAction::Back => {
                 let aid = self.state.active_tab_id().map(str::to_string);
@@ -1632,6 +1720,9 @@ impl BrowserShell {
                     SlintAction::Navigate(crate::core::app_state::NEW_TAB_URL.to_string()),
                     now,
                 );
+                self.focus_slint_window();
+                self.slint_chrome.focus_hero();
+                self.present_slint(true);
             }
             SlintAction::CycleEngine => {
                 let order = ["google", "youtube", "duckduckgo", "github", "wikipedia", "bing"];
@@ -1766,7 +1857,11 @@ impl BrowserShell {
                 self.open_panel(&panel, tab.as_deref(), now);
             }
             SlintAction::DismissToast => self.slint_chrome.dismiss_toast(),
-            SlintAction::FocusOmnibox => self.slint_chrome.focus_omnibox(),
+            SlintAction::FocusOmnibox => {
+                self.focus_slint_window();
+                self.slint_chrome.focus_omnibox();
+                self.present_slint(true);
+            }
             SlintAction::Escape => {
                 if self.panel_webview.is_some() {
                     self.close_panel(now);
@@ -3604,6 +3699,10 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     // Si vino una URL por CLI, cargar WebView2 recién ahora; si no, queda en 0 procesos WebView2.
     shell.sync_tab_views();
     shell.emit_memory_stats(now);
+    if shell.tab_views.is_empty() && shell.panel_webview.is_none() {
+        shell.focus_slint_window();
+        shell.slint_chrome.focus_hero();
+    }
     shell.present_slint(true);
 
     let mut next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
@@ -3611,7 +3710,11 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
 
     // `run` no retorna: el bucle termina con ControlFlow::Exit al cerrar la ventana.
     event_loop.run(move |event, _target, control_flow| {
-        let next_wake = next_sleep_check.min(next_mem_check);
+        let mut next_wake = next_sleep_check.min(next_mem_check);
+        if let Some(slint_dur) = slint::platform::duration_until_next_timer_update() {
+            let clamped = slint_dur.max(Duration::from_millis(16));
+            next_wake = next_wake.min(Instant::now() + clamped);
+        }
         *control_flow = ControlFlow::WaitUntil(next_wake);
 
         match event {
@@ -3628,7 +3731,12 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                     next_mem_check = now_inst + MEMORY_POLL_INTERVAL;
                 }
                 shell.present_slint(false);
-                *control_flow = ControlFlow::WaitUntil(next_sleep_check.min(next_mem_check));
+                let mut wake_after = next_sleep_check.min(next_mem_check);
+                if let Some(slint_dur) = slint::platform::duration_until_next_timer_update() {
+                    let clamped = slint_dur.max(Duration::from_millis(16));
+                    wake_after = wake_after.min(Instant::now() + clamped);
+                }
+                *control_flow = ControlFlow::WaitUntil(wake_after);
             }
             Event::UserEvent(UserEvent::SlintAction) => {
                 while let Ok(action) = slint_action_rx.try_recv() {
@@ -3744,7 +3852,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent { ref event, .. } => {
-                if let Some(action) = shell.slint_chrome.handle_tao_event(event) {
+                if let Some(action) = shell.slint_chrome.handle_tao_event(event, &shell.host.window) {
                     let now = crate::core::now_unix();
                     shell.handle_slint_action(action, now);
                     if shell.should_exit {

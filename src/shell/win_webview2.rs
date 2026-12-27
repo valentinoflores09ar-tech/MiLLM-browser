@@ -119,6 +119,63 @@ mod imp {
         drop(wv);
     }
 
+    pub fn reload_webview(wv: &WebView) -> bool {
+        let controller = wv.controller();
+        // SAFETY: Calls ICoreWebView2::Reload on the UI thread owning the controller.
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return false;
+            };
+            core.Reload().is_ok()
+        }
+    }
+
+    pub fn go_back_webview(wv: &WebView) -> bool {
+        let controller = wv.controller();
+        // SAFETY: Checks CanGoBack and calls GoBack on the UI thread owning the controller.
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return false;
+            };
+            let mut can_go_back = BOOL(0);
+            if core.CanGoBack(&mut can_go_back).is_ok() && can_go_back.as_bool() {
+                core.GoBack().is_ok()
+            } else {
+                false
+            }
+        }
+    }
+
+    pub fn go_forward_webview(wv: &WebView) -> bool {
+        let controller = wv.controller();
+        // SAFETY: Checks CanGoForward and calls GoForward on the UI thread owning the controller.
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return false;
+            };
+            let mut can_go_forward = BOOL(0);
+            if core.CanGoForward(&mut can_go_forward).is_ok() && can_go_forward.as_bool() {
+                core.GoForward().is_ok()
+            } else {
+                false
+            }
+        }
+    }
+
+    pub fn current_url(wv: &WebView) -> Option<String> {
+        let controller = wv.controller();
+        // SAFETY: Queries ICoreWebView2::Source and frees the returned PWSTR via take_pwstr.
+        unsafe {
+            let core = controller.CoreWebView2().ok()?;
+            let mut uri_ptr = PWSTR::null();
+            if core.Source(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
+                Some(take_pwstr(uri_ptr))
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn attach_network_blocker(
         wv: &WebView,
         rules: Arc<RwLock<RulesEngine>>,
@@ -450,6 +507,22 @@ mod imp {
         drop(wv);
     }
 
+    pub fn reload_webview(wv: &WebView) -> bool {
+        wv.evaluate_script("window.location.reload();").is_ok()
+    }
+
+    pub fn go_back_webview(wv: &WebView) -> bool {
+        wv.evaluate_script("window.history.back();").is_ok()
+    }
+
+    pub fn go_forward_webview(wv: &WebView) -> bool {
+        wv.evaluate_script("window.history.forward();").is_ok()
+    }
+
+    pub fn current_url(wv: &WebView) -> Option<String> {
+        wv.url().ok()
+    }
+
     pub fn attach_network_blocker(
         _wv: &WebView,
         _rules: Arc<RwLock<RulesEngine>>,
@@ -506,6 +579,22 @@ pub fn is_playing_audio(wv: &WebView) -> bool {
 
 pub fn close_webview(wv: WebView) {
     imp::close_webview(wv);
+}
+
+pub fn reload_webview(wv: &WebView) -> bool {
+    imp::reload_webview(wv)
+}
+
+pub fn go_back_webview(wv: &WebView) -> bool {
+    imp::go_back_webview(wv)
+}
+
+pub fn go_forward_webview(wv: &WebView) -> bool {
+    imp::go_forward_webview(wv)
+}
+
+pub fn current_url(wv: &WebView) -> Option<String> {
+    imp::current_url(wv)
 }
 
 pub fn attach_network_blocker(

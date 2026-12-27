@@ -500,9 +500,28 @@ pub fn normalize_navigation(raw: &str) -> Option<String> {
     normalize_navigation_with_engine(raw, crate::core::app_state::DEFAULT_SEARCH_ENGINE)
 }
 
+fn is_local_or_lan_host(host: &str) -> bool {
+    if host == "[::1]" || host.starts_with("[::1]:") {
+        return true;
+    }
+    let bare = host.split(':').next().unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost")
+        || bare == "127.0.0.1"
+        || bare == "0.0.0.0"
+        || bare.starts_with("192.168.")
+        || bare.starts_with("10.")
+    {
+        return true;
+    }
+    bare.strip_prefix("172.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|octet| octet.parse::<u8>().ok())
+        .is_some_and(|octet| (16..=31).contains(&octet))
+}
+
 /// Normaliza lo escrito en la barra unificada:
 /// - URL con esquema -> tal cual;
-/// - `localhost` / `127.0.0.1` -> `http://`;
+/// - `localhost` / `127.0.0.1` / `0.0.0.0` / `[::1]` / IP LAN -> `http://`;
 /// - dominio con punto -> `https://`;
 /// - cualquier otra cosa -> búsqueda en el motor elegido (`google` por defecto).
 pub fn normalize_navigation_with_engine(raw: &str, engine: &str) -> Option<String> {
@@ -536,7 +555,7 @@ pub fn normalize_navigation_with_engine(raw: &str, engine: &str) -> Option<Strin
         return Some(search_url_for_engine(input, engine));
     }
     let host = input.split('/').next().unwrap_or(input);
-    if host == "localhost" || host.starts_with("localhost:") || host.starts_with("127.0.0.1") {
+    if is_local_or_lan_host(host) {
         return Some(format!("http://{input}"));
     }
     if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') {
@@ -933,6 +952,38 @@ mod tests {
             ctx(1),
         );
         assert!(matches!(events.first(), Some(CoreEvent::Error { .. })));
+    }
+
+    #[test]
+    fn normalize_navigation_maneja_urls_locales_lan_y_https() {
+        assert_eq!(
+            normalize_navigation("https://127.0.0.1:8000").as_deref(),
+            Some("https://127.0.0.1:8000")
+        );
+        assert_eq!(
+            normalize_navigation("127.0.0.1:8000").as_deref(),
+            Some("http://127.0.0.1:8000")
+        );
+        assert_eq!(
+            normalize_navigation("192.168.1.50:8000").as_deref(),
+            Some("http://192.168.1.50:8000")
+        );
+        assert_eq!(
+            normalize_navigation("localhost:8000").as_deref(),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(
+            normalize_navigation("10.0.0.5:8000").as_deref(),
+            Some("http://10.0.0.5:8000")
+        );
+        assert_eq!(
+            normalize_navigation("172.16.0.10:8000").as_deref(),
+            Some("http://172.16.0.10:8000")
+        );
+        assert_eq!(
+            normalize_navigation("[::1]:8000").as_deref(),
+            Some("http://[::1]:8000")
+        );
     }
 
     #[test]

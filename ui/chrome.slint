@@ -41,6 +41,8 @@ component NavIconBtn inherits Rectangle {
     border-color: accent-orange ? #ff6a3d : #33d6e6;
 
     Text {
+        width: parent.width;
+        height: parent.height;
         text: label;
         color: active ? (accent-orange ? #ff9e7e : #6be7f2) : (ta.has-hover ? #f4f7fb : #b8c4d9);
         font-size: 13px;
@@ -68,12 +70,15 @@ component PillBtn inherits Rectangle {
 
     height: btn-height;
     min-width: txt.preferred-width + h-pad * 2;
+    preferred-width: txt.preferred-width + h-pad * 2;
     border-radius: 6px;
     background: active ? #143640 : (ta.has-hover ? bg-hover : bg);
     border-width: 1px;
     border-color: active ? #33d6e6 : border-col;
 
     txt := Text {
+        width: parent.width;
+        height: parent.height;
         text: label;
         color: active ? #7beaf5 : fg;
         font-size: fsize;
@@ -150,8 +155,20 @@ export component ChromeWindow inherits Window {
         hero-input.focus();
     }
 
+    public function omnibox-has-focus() -> bool {
+        return omnibox-input.has-focus;
+    }
+
+    public function hero-has-focus() -> bool {
+        return hero-input.has-focus;
+    }
+
     // ---------- Barra superior nativa (Slint software renderer) ----------
     VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.chrome-top-height;
         alignment: start;
         spacing: 0px;
 
@@ -296,8 +313,6 @@ export component ChromeWindow inherits Window {
                         clicked => { root.new-tab(); }
                     }
                 }
-
-                Rectangle { horizontal-stretch: 0.01; }
             }
         }
 
@@ -319,7 +334,6 @@ export component ChromeWindow inherits Window {
                 padding-top: 6px;
                 padding-bottom: 6px;
                 spacing: 5px;
-                alignment: start;
 
                 NavIconBtn { label: "←"; clicked => { root.go-back(); } }
                 NavIconBtn { label: "→"; clicked => { root.go-forward(); } }
@@ -329,12 +343,17 @@ export component ChromeWindow inherits Window {
                 // Omnibox nativo
                 Rectangle {
                     horizontal-stretch: 1;
-                    min-width: 180px;
+                    min-width: 240px;
                     height: 30px;
                     border-radius: 8px;
                     background: #090c14;
                     border-width: 1px;
                     border-color: omnibox-input.has-focus ? #33d6e6 : #243047;
+
+                    TouchArea {
+                        mouse-cursor: text;
+                        clicked => { omnibox-input.focus(); }
+                    }
 
                     HorizontalLayout {
                         padding-left: 8px;
@@ -350,6 +369,12 @@ export component ChromeWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1;
+                            height: parent.height;
+
+                            TouchArea {
+                                mouse-cursor: text;
+                                clicked => { omnibox-input.focus(); }
+                            }
 
                             if root.omnibox-text == "" : Text {
                                 x: 0px;
@@ -613,7 +638,7 @@ export component ChromeWindow inherits Window {
                     }
 
                     Text {
-                        text: "UI nativa Slint · 0 MB WebView2 al arrancar · Objetivo ≤ 200 MB en YouTube";
+                        text: "Navegador liviano · Privado y local";
                         color: #7c8da6;
                         font-size: 12px;
                     }
@@ -632,6 +657,11 @@ export component ChromeWindow inherits Window {
                     border-width: 1px;
                     border-color: hero-input.has-focus ? #33d6e6 : #243047;
 
+                    TouchArea {
+                        mouse-cursor: text;
+                        clicked => { hero-input.focus(); }
+                    }
+
                     HorizontalLayout {
                         padding-left: 14px;
                         padding-right: 6px;
@@ -639,6 +669,12 @@ export component ChromeWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1;
+                            height: parent.height;
+
+                            TouchArea {
+                                mouse-cursor: text;
+                                clicked => { hero-input.focus(); }
+                            }
 
                             if root.hero-search-text == "" : Text {
                                 x: 0px;

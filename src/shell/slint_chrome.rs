@@ -223,8 +223,28 @@ pub struct SlintChromeHost {
     cursor_pos: (f32, f32),
     modifiers: ModifiersState,
     pending_ime_dedup: Option<(Instant, String)>,
+    last_synced_url: String,
     needs_present: bool,
     pub toast_expires_at: Option<Instant>,
+}
+
+/// Recupera el foco de teclado Win32 hacia la ventana host (necesario tras mostrar WebView2 hijos).
+pub fn focus_host_window(window: &tao::window::Window) {
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
+        // SAFETY: Moves keyboard focus to the live top-level tao window owned by this UI thread.
+        unsafe {
+            let _ = SetFocus(hwnd);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
 }
 
 fn engine_meta(engine: &str) -> (&'static str, &'static str) {
@@ -307,10 +327,7 @@ fn map_tao_key_to_slint(key: &TaoKey<'_>, text: Option<&str>) -> Option<SharedSt
         TaoKey::End => Some(SlintKey::End.into()),
         TaoKey::PageUp => Some(SlintKey::PageUp.into()),
         TaoKey::PageDown => Some(SlintKey::PageDown.into()),
-        TaoKey::Shift => Some(SlintKey::Shift.into()),
-        TaoKey::Control => Some(SlintKey::Control.into()),
-        TaoKey::Alt => Some(SlintKey::Alt.into()),
-        TaoKey::Super => Some(SlintKey::Meta.into()),
+        TaoKey::Shift | TaoKey::Control | TaoKey::Alt | TaoKey::Super => None,
         TaoKey::Character(s) => {
             if let Some(t) = text.filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_control())) {
                 Some(SharedString::from(t))
@@ -411,6 +428,7 @@ impl SlintChromeHost {
         }
 
         let _ = ui.show();
+        sw_window.dispatch_event(SlintWinEvent::WindowActiveChanged(true));
 
         Ok(Self {
             sw_window,
@@ -422,6 +440,7 @@ impl SlintChromeHost {
             cursor_pos: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
             pending_ime_dedup: None,
+            last_synced_url: String::new(),
             needs_present: true,
             toast_expires_at: None,
         })
@@ -525,7 +544,33 @@ impl SlintChromeHost {
         self.needs_present = true;
     }
 
-    pub fn sync_state(&mut self, state: &AppState, showing_web: bool, panel_open: bool) {
+    pub fn notify_host_focused(&mut self, focused: bool) {
+        if !focused {
+            for (flag, skey) in [
+                (ModifiersState::CONTROL, SlintKey::Control),
+                (ModifiersState::SHIFT, SlintKey::Shift),
+                (ModifiersState::ALT, SlintKey::Alt),
+            ] {
+                if self.modifiers.contains(flag) {
+                    self.sw_window
+                        .dispatch_event(SlintWinEvent::KeyReleased { text: skey.into() });
+                }
+            }
+            self.modifiers = ModifiersState::empty();
+            self.pending_ime_dedup = None;
+        }
+        self.sw_window
+            .dispatch_event(SlintWinEvent::WindowActiveChanged(focused));
+        self.needs_present = true;
+    }
+
+    pub fn sync_state(
+        &mut self,
+        state: &AppState,
+        showing_web: bool,
+        panel_open: bool,
+        force_omnibox: bool,
+    ) {
         let active_id = state.active_tab_id();
         let tab_models: Vec<SlintTab> = state
             .tabs()
@@ -567,7 +612,13 @@ impl SlintChromeHost {
         } else {
             active_url
         };
-        self.ui.set_omnibox_text(SharedString::from(omnibox_val));
+        if force_omnibox
+            || !self.ui.invoke_omnibox_has_focus()
+            || self.last_synced_url != omnibox_val
+        {
+            self.ui.set_omnibox_text(SharedString::from(omnibox_val));
+            self.last_synced_url = omnibox_val.to_string();
+        }
         self.ui.set_is_https(active_url.starts_with("https://"));
         self.ui.set_showing_web(showing_web);
         self.ui.set_panel_open(panel_open);
@@ -607,9 +658,17 @@ impl SlintChromeHost {
     }
 
     /// Traduce eventos `tao 0.30` hacia Slint y devuelve atajos globales si aplican.
-    pub fn handle_tao_event(&mut self, event: &TaoWindowEvent<'_>) -> Option<SlintAction> {
+    pub fn handle_tao_event(
+        &mut self,
+        event: &TaoWindowEvent<'_>,
+        window: &tao::window::Window,
+    ) -> Option<SlintAction> {
         let scale = self.scale_factor as f32;
         match event {
+            TaoWindowEvent::Focused(focused) => {
+                self.notify_host_focused(*focused);
+                None
+            }
             TaoWindowEvent::CursorMoved { position, .. } => {
                 let x = (position.x as f32) / scale;
                 let y = (position.y as f32) / scale;
@@ -634,7 +693,11 @@ impl SlintChromeHost {
                 };
                 let position = LogicalPosition::new(self.cursor_pos.0, self.cursor_pos.1);
                 let ev = match state {
-                    ElementState::Pressed => SlintWinEvent::PointerPressed { position, button: btn },
+                    ElementState::Pressed => {
+                        focus_host_window(window);
+                        self.notify_host_focused(true);
+                        SlintWinEvent::PointerPressed { position, button: btn }
+                    }
                     ElementState::Released => {
                         SlintWinEvent::PointerReleased { position, button: btn }
                     }
@@ -911,6 +974,9 @@ mod tests {
             map_tao_key_to_slint(&TaoKey::Backspace, Some("\u{8}")),
             Some(bk)
         );
+        assert_eq!(map_tao_key_to_slint(&TaoKey::Control, None), None);
+        assert_eq!(map_tao_key_to_slint(&TaoKey::Shift, None), None);
+        assert_eq!(map_tao_key_to_slint(&TaoKey::Alt, None), None);
     }
 
     #[test]
