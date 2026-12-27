@@ -555,12 +555,10 @@ impl BrowserShell {
             CoreEvent::ProxyInfo { rules, .. } => self.slint_chrome.set_shield_count(*rules),
             CoreEvent::ZoomChanged { percent } => self.slint_chrome.set_zoom_percent(*percent),
             CoreEvent::Error { message } => self.slint_chrome.show_toast(message, true),
-            CoreEvent::CanvasState { canvas_json } => {
-                if let Some(raw) = canvas_json {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-                        if let Some(t) = v.get("brand_title").and_then(|x| x.as_str()) {
-                            self.slint_chrome.set_brand_title(t);
-                        }
+            CoreEvent::CanvasState { canvas_json: Some(raw) } => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if let Some(t) = v.get("brand_title").and_then(|x| x.as_str()) {
+                        self.slint_chrome.set_brand_title(t);
                     }
                 }
             }
