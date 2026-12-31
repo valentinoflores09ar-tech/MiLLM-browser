@@ -63,7 +63,9 @@ const STYLES_MARKER: &str = "/*{{MILLM_STYLES}}*/";
 const SCRIPT_MARKER: &str = "/*{{MILLM_SCRIPT}}*/";
 
 const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(15);
-const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const MEMORY_POLL_INTERVAL_ACTIVE: Duration = Duration::from_secs(4);
+const MEMORY_POLL_INTERVAL_IDLE: Duration = Duration::from_secs(15);
+const SUGGEST_DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_SDK_KEY_BYTES: usize = 128;
 const MAX_SDK_VAL_BYTES: usize = 64 * 1024;
 const MAX_SDK_LOG_CHARS: usize = 500;
@@ -415,8 +417,10 @@ struct BrowserShell {
     youtube_lite: bool,
     zoom_percent: u32,
     blocked_requests: Arc<AtomicU64>,
+    host_focused: bool,
     was_minimized: bool,
     last_auto_trim_unix: u64,
+    pending_suggest: Option<(Instant, String)>,
 
     base_rules: RulesEngine,
     rules: Arc<RwLock<RulesEngine>>,
@@ -550,6 +554,7 @@ impl BrowserShell {
 
     fn close_panel(&mut self, now: u64) {
         self.pending_panel = None;
+        self.clear_omnibox_suggestions(false);
         if let Some(wv) = self.panel_webview.take() {
             win_webview2::close_webview(wv);
             let _ = self.trim_all_working_sets();
@@ -689,14 +694,35 @@ impl BrowserShell {
         }
     }
 
+    fn has_live_webviews(&self) -> bool {
+        self.panel_webview.is_some() || !self.tab_views.is_empty()
+    }
+
+    fn memory_poll_interval(&self) -> Duration {
+        if self.was_minimized || !self.host_focused || !self.has_live_webviews() {
+            MEMORY_POLL_INTERVAL_IDLE
+        } else {
+            MEMORY_POLL_INTERVAL_ACTIVE
+        }
+    }
+
     fn emit_memory_stats(&mut self, now: u64) {
-        self.refresh_background_audio_flags();
-        let pids = self.collect_all_webview_pids();
-        let (mut total_ram_mb, process_count) = win_webview2::measure_total_ram_mb(&pids);
+        let has_webviews = self.has_live_webviews();
+        let (mut total_ram_mb, process_count) = if has_webviews {
+            self.refresh_background_audio_flags();
+            let pids = self.collect_all_webview_pids();
+            win_webview2::measure_total_ram_mb(&pids)
+        } else {
+            // Sin instancias WebView2: evita polling PID/COM de WebView2 en reposo.
+            win_webview2::measure_total_ram_mb(&[])
+        };
 
         // Presupuesto automático ≤ 200 MB: si se supera 185 MB, descarta la pestaña inactiva
         // más antigua (respetando fijadas/audio/form) y recorta working set.
-        if total_ram_mb > 185.0 && now.saturating_sub(self.last_auto_trim_unix) >= 20 {
+        if has_webviews
+            && total_ram_mb > 185.0
+            && now.saturating_sub(self.last_auto_trim_unix) >= 20
+        {
             self.last_auto_trim_unix = now;
             let evicted = self.state.enforce_ram_pressure_discard();
             for id in &evicted {
@@ -1617,9 +1643,73 @@ impl BrowserShell {
         0
     }
 
+    fn find_in_active_tab(&self, query: &str, backwards: bool) {
+        let trimmed = query.trim();
+        let active_id = self.state.active_tab_id().map(str::to_string);
+        if let Some((wv, q_json)) = active_id
+            .filter(|_| !trimmed.is_empty())
+            .and_then(|aid| self.tab_views.get(&aid))
+            .zip(serde_json::to_string(trimmed).ok())
+        {
+            let back = if backwards { "true" } else { "false" };
+            let js = format!("try{{window.find({q_json},false,{back},true);}}catch(_){{}}");
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn clear_find_highlight(&self) {
+        if let Some(wv) = self
+            .state
+            .active_tab_id()
+            .and_then(|aid| self.tab_views.get(aid))
+        {
+            let _ = wv.evaluate_script(
+                "try{window.getSelection&&window.getSelection().removeAllRanges();}catch(_){}",
+            );
+        }
+    }
+
+    fn clear_omnibox_suggestions(&mut self, sync_if_changed: bool) {
+        self.pending_suggest = None;
+        if self.slint_chrome.clear_suggestions() {
+            self.layout.top = self.slint_chrome.chrome_top_height();
+            if sync_if_changed {
+                self.sync_tab_views();
+            }
+        }
+    }
+
+    fn flush_pending_suggestions(&mut self) {
+        let Some((due, query)) = self.pending_suggest.as_ref() else {
+            return;
+        };
+        if Instant::now() < *due {
+            return;
+        }
+        let query = query.clone();
+        self.pending_suggest = None;
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 2 {
+            self.clear_omnibox_suggestions(true);
+            return;
+        }
+        let rows = self
+            .db
+            .as_ref()
+            .and_then(|db| db.search_suggestions(trimmed, 5).ok())
+            .unwrap_or_default();
+        let old_top = self.layout.top;
+        self.slint_chrome.set_suggestions(&rows);
+        self.layout.top = self.slint_chrome.chrome_top_height();
+        if (self.layout.top - old_top).abs() > 0.5 {
+            self.sync_tab_views();
+        }
+    }
+
     fn handle_slint_action(&mut self, action: SlintAction, now: u64) {
         match action {
             SlintAction::ActivateTab(id) => {
+                self.clear_omnibox_suggestions(false);
                 if self.panel_webview.is_some() {
                     self.close_panel(now);
                 }
@@ -1639,6 +1729,7 @@ impl BrowserShell {
                 }
             }
             SlintAction::CloseTab(id) => {
+                self.clear_omnibox_suggestions(false);
                 if self.state.tabs().len() <= 1 && self.state.tab(&id).is_some() {
                     self.should_exit = true;
                     return;
@@ -1673,6 +1764,7 @@ impl BrowserShell {
                 }
             }
             SlintAction::NewTab => {
+                self.clear_omnibox_suggestions(false);
                 if self.panel_webview.is_some() {
                     self.close_panel(now);
                 }
@@ -1685,12 +1777,14 @@ impl BrowserShell {
                 self.present_slint(true);
             }
             SlintAction::Navigate(raw) => {
+                self.clear_omnibox_suggestions(false);
                 if self.panel_webview.is_some() {
                     self.close_panel(now);
                 }
                 let Some(target) =
                     ipc::normalize_navigation_with_engine(&raw, self.state.search_engine())
                 else {
+                    self.sync_tab_views();
                     return;
                 };
                 if let Some(aid) = self.state.active_tab_id().map(str::to_string) {
@@ -1702,6 +1796,32 @@ impl BrowserShell {
                 }
                 self.sync_window_title();
                 self.sync_slint_chrome_force();
+            }
+            SlintAction::OmniboxEdited(raw) => {
+                if raw.trim().chars().count() < 2 {
+                    self.clear_omnibox_suggestions(true);
+                } else {
+                    self.pending_suggest = Some((Instant::now() + SUGGEST_DEBOUNCE, raw));
+                }
+            }
+            SlintAction::FindOpen => {
+                self.clear_omnibox_suggestions(false);
+                self.focus_slint_window();
+                self.slint_chrome.open_find();
+                self.sync_tab_views();
+                self.present_slint(true);
+            }
+            SlintAction::FindNext(query) => {
+                self.find_in_active_tab(&query, false);
+            }
+            SlintAction::FindPrev(query) => {
+                self.find_in_active_tab(&query, true);
+            }
+            SlintAction::FindClose => {
+                self.slint_chrome.close_find();
+                self.clear_find_highlight();
+                self.sync_tab_views();
+                self.present_slint(true);
             }
             SlintAction::Back => {
                 let aid = self.state.active_tab_id().map(str::to_string);
@@ -1854,6 +1974,7 @@ impl BrowserShell {
                 self.slint_chrome.set_zoom_percent(self.zoom_percent);
             }
             SlintAction::OpenPanel { panel, tab } => {
+                self.clear_omnibox_suggestions(false);
                 self.open_panel(&panel, tab.as_deref(), now);
             }
             SlintAction::DismissToast => self.slint_chrome.dismiss_toast(),
@@ -1865,6 +1986,13 @@ impl BrowserShell {
             SlintAction::Escape => {
                 if self.panel_webview.is_some() {
                     self.close_panel(now);
+                } else if self.slint_chrome.suggestions_visible()
+                    || self.pending_suggest.is_some()
+                {
+                    self.clear_omnibox_suggestions(true);
+                    self.present_slint(true);
+                } else if self.slint_chrome.is_find_open() {
+                    self.handle_slint_action(SlintAction::FindClose, now);
                 }
             }
         }
@@ -2128,18 +2256,7 @@ impl BrowserShell {
                 );
             }
             UiMessage::FindInPage { query, backwards } => {
-                let trimmed = query.trim();
-                let active_id = self.state.active_tab_id().map(str::to_string);
-                if let Some((wv, q_json)) = active_id
-                    .filter(|_| !trimmed.is_empty())
-                    .and_then(|aid| self.tab_views.get(&aid))
-                    .zip(serde_json::to_string(trimmed).ok())
-                {
-                    let back = if backwards { "true" } else { "false" };
-                    let js =
-                        format!("try{{window.find({q_json},false,{back},true);}}catch(_){{}}");
-                    let _ = wv.evaluate_script(&js);
-                }
+                self.find_in_active_tab(&query, backwards);
             }
             UiMessage::NewBackgroundTab { url } => {
                 let target = ipc::normalize_navigation_with_engine(&url, self.state.search_engine())
@@ -3635,7 +3752,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let wasm_registry = SandboxRegistry::load(data_dir.clone());
 
     console.info(
-        "MiLLM Browser v2.0 listo: UI nativa Slint (0 MB WebView2 al arrancar), objetivo ≤ 200 MB YT (Modo Cine 200M + Auto-Trim), migración de datos/cookies (Fase 2.1) y Lienzo Vivo Multi-IA.",
+        "MiLLM Browser v2.1.0 listo: UI nativa Slint (blit bajo demanda + iconos Path), FindBar Ctrl+F, autocompletado SQLite, polling RAM adaptativo y migración de datos/cookies.",
         now,
     );
 
@@ -3672,8 +3789,10 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         youtube_lite,
         zoom_percent: 100,
         blocked_requests: Arc::new(AtomicU64::new(0)),
+        host_focused: true,
         was_minimized: false,
         last_auto_trim_unix: 0,
+        pending_suggest: None,
         base_rules,
         rules,
         proxy_addr,
@@ -3706,37 +3825,27 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     shell.present_slint(true);
 
     let mut next_sleep_check = Instant::now() + SLEEP_CHECK_INTERVAL;
-    let mut next_mem_check = Instant::now() + MEMORY_POLL_INTERVAL;
+    let mut next_mem_check = Instant::now() + shell.memory_poll_interval();
 
     // `run` no retorna: el bucle termina con ControlFlow::Exit al cerrar la ventana.
     event_loop.run(move |event, _target, control_flow| {
-        let mut next_wake = next_sleep_check.min(next_mem_check);
-        if let Some(slint_dur) = slint::platform::duration_until_next_timer_update() {
-            let clamped = slint_dur.max(Duration::from_millis(16));
-            next_wake = next_wake.min(Instant::now() + clamped);
-        }
-        *control_flow = ControlFlow::WaitUntil(next_wake);
-
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 let now_inst = Instant::now();
                 let now = crate::core::now_unix();
                 shell.slint_chrome.tick_toast();
+                shell.flush_pending_suggestions();
                 if now_inst >= next_sleep_check {
                     shell.handle_sleep_tick(now);
                     next_sleep_check = now_inst + SLEEP_CHECK_INTERVAL;
                 }
                 if now_inst >= next_mem_check {
-                    shell.emit_memory_stats(now);
-                    next_mem_check = now_inst + MEMORY_POLL_INTERVAL;
+                    if shell.has_live_webviews() {
+                        shell.emit_memory_stats(now);
+                    }
+                    next_mem_check = now_inst + shell.memory_poll_interval();
                 }
                 shell.present_slint(false);
-                let mut wake_after = next_sleep_check.min(next_mem_check);
-                if let Some(slint_dur) = slint::platform::duration_until_next_timer_update() {
-                    let clamped = slint_dur.max(Duration::from_millis(16));
-                    wake_after = wake_after.min(Instant::now() + clamped);
-                }
-                *control_flow = ControlFlow::WaitUntil(wake_after);
             }
             Event::UserEvent(UserEvent::SlintAction) => {
                 while let Ok(action) = slint_action_rx.try_recv() {
@@ -3845,11 +3954,26 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 shell.resize_all(w, h);
             }
             Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                shell.host_focused = focused;
+                shell.slint_chrome.notify_host_focused(focused);
+                if focused && shell.has_live_webviews() {
+                    let soon = Instant::now() + MEMORY_POLL_INTERVAL_ACTIVE;
+                    if soon < next_mem_check {
+                        next_mem_check = soon;
+                    }
+                }
+                shell.present_slint(false);
+            }
+            Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
                 shell.shutdown_cleanly();
                 *control_flow = ControlFlow::Exit;
+                return;
             }
             Event::WindowEvent { ref event, .. } => {
                 if let Some(action) = shell.slint_chrome.handle_tao_event(event, &shell.host.window) {
@@ -3864,6 +3988,18 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 shell.present_slint(false);
             }
             _ => {}
+        }
+
+        if !matches!(*control_flow, ControlFlow::Exit) {
+            let mut wake_after = next_sleep_check.min(next_mem_check);
+            if let Some((suggest_due, _)) = shell.pending_suggest.as_ref() {
+                wake_after = wake_after.min(*suggest_due);
+            }
+            if let Some(slint_dur) = slint::platform::duration_until_next_timer_update() {
+                let clamped = slint_dur.max(Duration::from_millis(16));
+                wake_after = wake_after.min(Instant::now() + clamped);
+            }
+            *control_flow = ControlFlow::WaitUntil(wake_after);
         }
     });
 }

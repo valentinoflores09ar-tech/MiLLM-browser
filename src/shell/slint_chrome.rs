@@ -77,6 +77,11 @@ pub enum SlintAction {
     TogglePinTab(String),
     NewTab,
     Navigate(String),
+    OmniboxEdited(String),
+    FindOpen,
+    FindNext(String),
+    FindPrev(String),
+    FindClose,
     Back,
     Forward,
     Reload,
@@ -293,6 +298,10 @@ fn default_shortcuts() -> Vec<SlintShortcut> {
     ]
 }
 
+fn should_blit_frame(rendered: bool, force: bool, needs_present: bool) -> bool {
+    rendered || force || needs_present
+}
+
 fn should_skip_ime_text(
     pending: &mut Option<(Instant, String)>,
     txt: &str,
@@ -395,6 +404,10 @@ impl SlintChromeHost {
         wire!(on_toggle_pin_tab, |id| SlintAction::TogglePinTab(id.to_string()));
         wire!(on_new_tab, || SlintAction::NewTab);
         wire!(on_navigate, |url| SlintAction::Navigate(url.to_string()));
+        wire!(on_omnibox_edited, |text| SlintAction::OmniboxEdited(text.to_string()));
+        wire!(on_find_next, |q| SlintAction::FindNext(q.to_string()));
+        wire!(on_find_prev, |q| SlintAction::FindPrev(q.to_string()));
+        wire!(on_find_close, || SlintAction::FindClose);
         wire!(on_go_back, || SlintAction::Back);
         wire!(on_go_forward, || SlintAction::Forward);
         wire!(on_reload_page, || SlintAction::Reload);
@@ -460,6 +473,69 @@ impl SlintChromeHost {
         self.ui.invoke_focus_hero();
         self.sw_window.request_redraw();
         self.needs_present = true;
+    }
+
+    pub fn is_find_open(&self) -> bool {
+        self.ui.get_find_open()
+    }
+
+    pub fn open_find(&mut self) {
+        self.ui.set_find_open(true);
+        self.ui.invoke_focus_find();
+        self.sw_window.request_redraw();
+        self.needs_present = true;
+    }
+
+    pub fn close_find(&mut self) {
+        if self.ui.get_find_open() {
+            self.ui.set_find_open(false);
+            self.sw_window.request_redraw();
+            self.needs_present = true;
+        }
+    }
+
+    pub fn find_text(&self) -> String {
+        self.ui.get_find_text().to_string()
+    }
+
+    pub fn suggestions_visible(&self) -> bool {
+        self.ui.get_suggestions_visible()
+    }
+
+    pub fn set_suggestions(&mut self, items: &[(String, String, bool)]) {
+        let models: Vec<SlintSuggestion> = items
+            .iter()
+            .take(5)
+            .map(|(url, title, is_bookmark)| {
+                let display_title = if title.trim().is_empty() {
+                    url.strip_prefix("https://")
+                        .or_else(|| url.strip_prefix("http://"))
+                        .unwrap_or(url.as_str())
+                } else {
+                    title.as_str()
+                };
+                SlintSuggestion {
+                    title: SharedString::from(display_title),
+                    url: SharedString::from(url.as_str()),
+                    is_bookmark: *is_bookmark,
+                }
+            })
+            .collect();
+        let visible = !models.is_empty();
+        self.ui.set_suggestions(ModelRc::new(VecModel::from(models)));
+        self.ui.set_suggestions_visible(visible);
+        self.needs_present = true;
+    }
+
+    pub fn clear_suggestions(&mut self) -> bool {
+        if !self.ui.get_suggestions_visible() {
+            return false;
+        }
+        self.ui
+            .set_suggestions(ModelRc::new(VecModel::from(Vec::<SlintSuggestion>::new())));
+        self.ui.set_suggestions_visible(false);
+        self.needs_present = true;
+        true
     }
 
     pub fn set_brand_title(&mut self, title: &str) {
@@ -676,12 +752,10 @@ impl SlintChromeHost {
                 self.sw_window.dispatch_event(SlintWinEvent::PointerMoved {
                     position: LogicalPosition::new(x, y),
                 });
-                self.needs_present = true;
                 None
             }
             TaoWindowEvent::CursorLeft { .. } => {
                 self.sw_window.dispatch_event(SlintWinEvent::PointerExited);
-                self.needs_present = true;
                 None
             }
             TaoWindowEvent::MouseInput { state, button, .. } => {
@@ -753,6 +827,14 @@ impl SlintChromeHost {
                     if matches!(key_event.logical_key, TaoKey::F5) {
                         return Some(SlintAction::Reload);
                     }
+                    if matches!(key_event.logical_key, TaoKey::F3) && self.is_find_open() {
+                        let q = self.find_text();
+                        return Some(if shift {
+                            SlintAction::FindPrev(q)
+                        } else {
+                            SlintAction::FindNext(q)
+                        });
+                    }
                     if matches!(key_event.logical_key, TaoKey::Escape) {
                         return Some(SlintAction::Escape);
                     }
@@ -778,6 +860,7 @@ impl SlintChromeHost {
                             }
                             match lower.as_str() {
                                 "l" | "k" => return Some(SlintAction::FocusOmnibox),
+                                "f" => return Some(SlintAction::FindOpen),
                                 "t" => return Some(SlintAction::NewTab),
                                 "w" => return Some(SlintAction::CloseActiveTab),
                                 "r" => return Some(SlintAction::Reload),
@@ -845,16 +928,13 @@ impl SlintChromeHost {
     ) {
         slint::platform::update_timers_and_animations();
         let stride = self.buf_w as usize;
-        let mut rendered = false;
         let buf = &mut self.buffer;
-        self.sw_window.draw_if_needed(|renderer| {
+        let rendered = self.sw_window.draw_if_needed(|renderer| {
             renderer.render(buf, stride);
-            rendered = true;
         });
-        if !(rendered || force || self.needs_present) {
+        if !should_blit_frame(rendered, force, self.needs_present) {
             return;
         }
-        self.needs_present = false;
 
         let blit_h = clip_height_phys
             .unwrap_or(self.buf_h)
@@ -901,6 +981,7 @@ impl SlintChromeHost {
                     SRCCOPY,
                 );
                 let _ = ReleaseDC(hwnd, hdc);
+                self.needs_present = false;
             }
         }
     }
@@ -916,16 +997,13 @@ impl SlintChromeHost {
         use gtk::prelude::WidgetExt;
         slint::platform::update_timers_and_animations();
         let stride = self.buf_w as usize;
-        let mut rendered = false;
         let buf = &mut self.buffer;
-        self.sw_window.draw_if_needed(|renderer| {
+        let rendered = self.sw_window.draw_if_needed(|renderer| {
             renderer.render(buf, stride);
-            rendered = true;
         });
-        if !(rendered || force || self.needs_present) {
+        if !should_blit_frame(rendered, force, self.needs_present) {
             return;
         }
-        self.needs_present = false;
 
         let blit_h = clip_height_phys
             .unwrap_or(self.buf_h)
@@ -945,6 +1023,7 @@ impl SlintChromeHost {
         let logical_h = ((f64::from(blit_h)) / self.scale_factor).round().max(1.0) as i32;
         area.set_size_request(logical_w, logical_h);
         area.queue_draw();
+        self.needs_present = false;
     }
 }
 
@@ -1013,5 +1092,41 @@ mod tests {
             "a",
             t0 + Duration::from_millis(150)
         ));
+    }
+
+    #[test]
+    fn should_blit_frame_omite_frames_sin_cambios() {
+        assert!(!should_blit_frame(false, false, false));
+        assert!(should_blit_frame(true, false, false));
+        assert!(should_blit_frame(false, true, false));
+        assert!(should_blit_frame(false, false, true));
+    }
+
+    #[test]
+    fn cursor_move_y_cursor_left_no_fuerzan_blit_sin_zona_sucia() {
+        let sw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        sw.set_size(PhysicalSize::new(32, 32));
+        let mut buf = vec![BgraPixel::default(); 32 * 32];
+        // Consumir cualquier estado sucio inicial de la ventana vacía.
+        let _ = sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, 32);
+        });
+
+        let needs_present = false;
+        sw.dispatch_event(SlintWinEvent::PointerMoved {
+            position: LogicalPosition::new(12.0, 14.0),
+        });
+        let rendered_move = sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, 32);
+        });
+        assert!(!rendered_move);
+        assert!(!should_blit_frame(rendered_move, false, needs_present));
+
+        sw.dispatch_event(SlintWinEvent::PointerExited);
+        let rendered_exit = sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, 32);
+        });
+        assert!(!rendered_exit);
+        assert!(!should_blit_frame(rendered_exit, false, needs_present));
     }
 }

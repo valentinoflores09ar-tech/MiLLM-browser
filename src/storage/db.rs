@@ -190,6 +190,65 @@ impl Db {
         Ok(out)
     }
 
+    /// Sugerencias para el omnibox (marcadores primero, luego historial reciente),
+    /// deduplicadas por URL y acotadas a `limit`.
+    pub fn search_suggestions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, bool)>> {
+        let q = query.trim();
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like_pattern(&q.to_ascii_lowercase()));
+        let mut out = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::new();
+
+        let mut bm_stmt = self.conn.prepare(
+            "SELECT url, title FROM bookmarks
+             WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let bm_rows = bm_stmt.query_map(params![&pattern, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in bm_rows {
+            let (url, title) = row?;
+            if seen.insert(url.clone()) {
+                out.push((url, title, true));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            let hist_limit = (remaining.saturating_mul(6)).max(25) as i64;
+            let mut h_stmt = self.conn.prepare(
+                "SELECT url, title FROM history
+                 WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
+                 ORDER BY visited_at DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let h_rows = h_stmt.query_map(params![&pattern, hist_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in h_rows {
+                let (url, title) = row?;
+                if seen.insert(url.clone()) {
+                    out.push((url, title, false));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ---------------------------------------------------------------- downloads
 
     #[allow(dead_code)]
@@ -410,6 +469,21 @@ impl Db {
     }
 }
 
+/// Escapa comodines de SQL `LIKE` usando `\` como carácter de escape.
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +579,35 @@ mod tests {
         assert!(db.remove_bookmark("https://github.com").expect("rm"));
         assert!(!db.remove_bookmark("https://github.com").expect("rm2"));
         assert!(!db.is_bookmarked("https://github.com").expect("chk3"));
+    }
+
+    #[test]
+    fn sugerencias_combinan_marcadores_e_historial_sin_duplicados() {
+        let db = Db::open_in_memory().expect("db");
+        db.upsert_bookmark("https://rust-lang.org", "Rust Lang", 100)
+            .expect("bm");
+        db.add_history("https://rust-lang.org", "Rust old", 50)
+            .expect("h1");
+        db.add_history("https://doc.rust-lang.org", "Rust Docs", 120)
+            .expect("h2");
+        db.add_history("https://doc.rust-lang.org", "Rust Docs New", 150)
+            .expect("h3");
+        db.add_history("https://example.com/100%_test", "Literal", 160)
+            .expect("h4");
+
+        let rows = db.search_suggestions("RUST", 5).expect("sug");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "https://rust-lang.org");
+        assert!(rows[0].2);
+        assert_eq!(rows[1].0, "https://doc.rust-lang.org");
+        assert_eq!(rows[1].1, "Rust Docs New");
+        assert!(!rows[1].2);
+
+        let literal = db.search_suggestions("100%_t", 5).expect("lit");
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].0, "https://example.com/100%_test");
+
+        assert!(db.search_suggestions("   ", 5).expect("empty").is_empty());
+        assert_eq!(db.search_suggestions("rust", 1).expect("cap").len(), 1);
     }
 }
