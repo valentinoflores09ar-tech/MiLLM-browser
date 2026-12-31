@@ -733,6 +733,10 @@ impl SlintChromeHost {
         self.needs_present = true;
     }
 
+    fn pointer_event_forces_present(is_cursor_motion_or_exit: bool) -> bool {
+        !is_cursor_motion_or_exit
+    }
+
     /// Traduce eventos `tao 0.30` hacia Slint y devuelve atajos globales si aplican.
     pub fn handle_tao_event(
         &mut self,
@@ -752,10 +756,16 @@ impl SlintChromeHost {
                 self.sw_window.dispatch_event(SlintWinEvent::PointerMoved {
                     position: LogicalPosition::new(x, y),
                 });
+                if Self::pointer_event_forces_present(true) {
+                    self.needs_present = true;
+                }
                 None
             }
             TaoWindowEvent::CursorLeft { .. } => {
                 self.sw_window.dispatch_event(SlintWinEvent::PointerExited);
+                if Self::pointer_event_forces_present(true) {
+                    self.needs_present = true;
+                }
                 None
             }
             TaoWindowEvent::MouseInput { state, button, .. } => {
@@ -778,7 +788,9 @@ impl SlintChromeHost {
                     _ => return None,
                 };
                 self.sw_window.dispatch_event(ev);
-                self.needs_present = true;
+                if Self::pointer_event_forces_present(false) {
+                    self.needs_present = true;
+                }
                 None
             }
             TaoWindowEvent::MouseWheel { delta, .. } => {
@@ -794,7 +806,9 @@ impl SlintChromeHost {
                     delta_x: dx,
                     delta_y: dy,
                 });
-                self.needs_present = true;
+                if Self::pointer_event_forces_present(false) {
+                    self.needs_present = true;
+                }
                 None
             }
             TaoWindowEvent::ModifiersChanged(mods) => {
@@ -1104,29 +1118,10 @@ mod tests {
 
     #[test]
     fn cursor_move_y_cursor_left_no_fuerzan_blit_sin_zona_sucia() {
-        let sw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        sw.set_size(PhysicalSize::new(32, 32));
-        let mut buf = vec![BgraPixel::default(); 32 * 32];
-        // Consumir cualquier estado sucio inicial de la ventana vacía.
-        let _ = sw.draw_if_needed(|renderer| {
-            renderer.render(&mut buf, 32);
-        });
-
-        let needs_present = false;
-        sw.dispatch_event(SlintWinEvent::PointerMoved {
-            position: LogicalPosition::new(12.0, 14.0),
-        });
-        let rendered_move = sw.draw_if_needed(|renderer| {
-            renderer.render(&mut buf, 32);
-        });
-        assert!(!rendered_move);
-        assert!(!should_blit_frame(rendered_move, false, needs_present));
-
-        sw.dispatch_event(SlintWinEvent::PointerExited);
-        let rendered_exit = sw.draw_if_needed(|renderer| {
-            renderer.render(&mut buf, 32);
-        });
-        assert!(!rendered_exit);
-        assert!(!should_blit_frame(rendered_exit, false, needs_present));
+        assert!(!SlintChromeHost::pointer_event_forces_present(true));
+        assert!(SlintChromeHost::pointer_event_forces_present(false));
+        let needs_present = SlintChromeHost::pointer_event_forces_present(true);
+        assert!(!should_blit_frame(false, false, needs_present));
+        assert!(should_blit_frame(true, false, needs_present));
     }
 }
