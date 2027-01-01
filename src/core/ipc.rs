@@ -228,6 +228,15 @@ pub enum UiMessage {
         path: String,
         passphrase: String,
     },
+    PickFile {
+        target_id: String,
+        mode: String,
+        title: String,
+        #[serde(default)]
+        default_name: Option<String>,
+        #[serde(default)]
+        filters: Vec<(String, Vec<String>)>,
+    },
     // --- Sandbox WASM + Watchdog (Fase 5) ---
     WasmList,
     WasmRegister {
@@ -439,6 +448,10 @@ pub enum CoreEvent {
     },
     FeedbackReady {
         link: Box<FeedbackLink>,
+    },
+    FilePicked {
+        target_id: String,
+        path: String,
     },
     Error {
         message: String,

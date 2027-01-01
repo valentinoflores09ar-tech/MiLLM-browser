@@ -1669,6 +1669,11 @@
       case "backup_status":
         setMsg("backupMsg", String(ev.message || ""), !ev.ok);
         break;
+      case "file_picked":
+        if (ev.target_id && $(ev.target_id)) {
+          $(ev.target_id).value = String(ev.path || "");
+        }
+        break;
       case "open_panel":
         app.panelOnly = true;
         document.body.classList.add("panel-only");
@@ -2147,6 +2152,26 @@
         history: Boolean(!$("chkMigHistory") || $("chkMigHistory").checked),
         cookies: Boolean($("chkMigCookies") && $("chkMigCookies").checked)
       });
+    });
+  }
+  if ($("btnPickCookiesImport")) {
+    $("btnPickCookiesImport").addEventListener("click", () => {
+      dispatch({ type: "pick_file", target_id: "cookiesImportPath", mode: "open", title: "Elegir archivo de cookies", filters: [["Cookies", ["txt", "json", "enc"]]] });
+    });
+  }
+  if ($("btnPickCookiesExport")) {
+    $("btnPickCookiesExport").addEventListener("click", () => {
+      dispatch({ type: "pick_file", target_id: "cookiesExportPath", mode: "save", title: "Guardar cookies cifradas", default_name: "millm-cookies.millm-cookies.enc", filters: [["Cookies cifradas", ["enc"]]] });
+    });
+  }
+  if ($("btnPickBackupExport")) {
+    $("btnPickBackupExport").addEventListener("click", () => {
+      dispatch({ type: "pick_file", target_id: "backupExportPath", mode: "save", title: "Guardar respaldo cifrado", default_name: "millm-backup.millm-backup.enc", filters: [["Respaldo MiLLM", ["enc"]]] });
+    });
+  }
+  if ($("btnPickBackupImport")) {
+    $("btnPickBackupImport").addEventListener("click", () => {
+      dispatch({ type: "pick_file", target_id: "backupImportPath", mode: "open", title: "Elegir respaldo cifrado", filters: [["Respaldo MiLLM", ["enc"]]] });
     });
   }
   if ($("btnCookiesImport")) {

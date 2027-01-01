@@ -505,14 +505,14 @@
             <span class="muted small">100% local · AES-256-GCM</span>
           </div>
           <div class="form-grid">
-            <label class="field"><span>Ruta archivo cookies (.txt / .json / .millm-cookies.enc)</span><input id="cookiesImportPath" type="text" placeholder="C:\ruta\cookies.txt" /></label>
+            <label class="field"><span>Archivo de cookies (.txt / .json / .millm-cookies.enc)</span><div style="display:flex;gap:6px;align-items:center;"><input id="cookiesImportPath" type="text" placeholder="Elegí un archivo de cookies…" style="flex:1;min-width:0;" /><button id="btnPickCookiesImport" class="btn" type="button" style="flex-shrink:0;">Elegir…</button></div></label>
             <label class="field"><span>Frase secreta (solo si es .enc)</span><input id="cookiesImportPass" type="password" autocomplete="off" /></label>
           </div>
           <div class="row-actions">
             <button id="btnCookiesImport" class="btn primary" type="button">Importar cookies</button>
           </div>
           <div class="form-grid" style="margin-top:10px">
-            <label class="field"><span>Ruta de exportación (.millm-cookies.enc)</span><input id="cookiesExportPath" type="text" placeholder="Vacío = carpeta de datos automática" /></label>
+            <label class="field"><span>Destino de exportación (.millm-cookies.enc)</span><div style="display:flex;gap:6px;align-items:center;"><input id="cookiesExportPath" type="text" placeholder="Vacío = carpeta automática" style="flex:1;min-width:0;" /><button id="btnPickCookiesExport" class="btn" type="button" style="flex-shrink:0;">Guardar…</button></div></label>
             <label class="field"><span>Frase secreta (mín. 6 caracteres)</span><input id="cookiesExportPass" type="password" autocomplete="off" /></label>
           </div>
           <div class="row-actions">
@@ -527,7 +527,7 @@
             <span class="muted small">AES-256-GCM + Argon2id (formato v2)</span>
           </div>
           <div class="form-grid">
-            <label class="field"><span>Ruta de salida</span><input id="backupExportPath" type="text" placeholder="Vacío = carpeta de datos automática" /></label>
+            <label class="field"><span>Archivo de salida (.millm-backup.enc)</span><div style="display:flex;gap:6px;align-items:center;"><input id="backupExportPath" type="text" placeholder="Vacío = carpeta automática" style="flex:1;min-width:0;" /><button id="btnPickBackupExport" class="btn" type="button" style="flex-shrink:0;">Guardar…</button></div></label>
             <label class="field"><span>Frase secreta (mín. 6 caracteres)</span><input id="backupExportPass" type="password" autocomplete="off" /></label>
           </div>
           <label class="inline-check">
@@ -542,7 +542,7 @@
         <div class="card">
           <div class="card-head"><strong>Importar respaldo cifrado</strong></div>
           <div class="form-grid">
-            <label class="field"><span>Ruta del archivo <code>.millm-backup.enc</code></span><input id="backupImportPath" type="text" /></label>
+            <label class="field"><span>Archivo de respaldo <code>.millm-backup.enc</code></span><div style="display:flex;gap:6px;align-items:center;"><input id="backupImportPath" type="text" placeholder="Elegí un respaldo…" style="flex:1;min-width:0;" /><button id="btnPickBackupImport" class="btn" type="button" style="flex-shrink:0;">Elegir…</button></div></label>
             <label class="field"><span>Frase secreta</span><input id="backupImportPass" type="password" autocomplete="off" /></label>
           </div>
           <div class="row-actions">

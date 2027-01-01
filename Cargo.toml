@@ -1,6 +1,6 @@
 [package]
 name = "millm-browser"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "MiLLM Browser — UI nativa Slint, WebView2 perezoso (≤200 MB YT), migración de cookies y Lienzo Vivo Multi-IA"
 license = "MIT"
@@ -22,6 +22,7 @@ rand = "0.8"
 base64 = "0.22"
 zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rfd = "0.15"
 wasmtime = "51"
 slint = { version = "1.9", default-features = false, features = ["compat-1-2", "renderer-software", "std"] }
 

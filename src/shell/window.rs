@@ -81,6 +81,7 @@ enum UserEvent {
     AiResult,
     AiChatResult,
     WasmResult,
+    FilePicked,
 }
 
 enum ContentNavEvent {
@@ -443,6 +444,7 @@ struct BrowserShell {
     ai_tx: mpsc::Sender<Result<GeneratedModule, String>>,
     ai_chat_tx: mpsc::Sender<Result<AiChatResult, String>>,
     wasm_tx: mpsc::Sender<SandboxRunReport>,
+    file_pick_tx: mpsc::Sender<(String, String)>,
     pending_page_ctx: HashMap<String, oneshot::Sender<PageContextInput>>,
     page_ctx_seq: u64,
 }
@@ -2949,6 +2951,40 @@ impl BrowserShell {
                     }
                 }
             }
+            UiMessage::PickFile {
+                target_id,
+                mode,
+                title,
+                default_name,
+                filters,
+            } => {
+                let tx = self.file_pick_tx.clone();
+                let wake = self.event_proxy.clone();
+                std::thread::spawn(move || {
+                    let mut dlg = rfd::FileDialog::new();
+                    if !title.trim().is_empty() {
+                        dlg = dlg.set_title(&title);
+                    }
+                    if let Some(dn) = default_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        dlg = dlg.set_file_name(dn);
+                    }
+                    for (label, exts) in &filters {
+                        let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+                        if !ext_refs.is_empty() {
+                            dlg = dlg.add_filter(label, &ext_refs);
+                        }
+                    }
+                    let chosen = if mode == "save" {
+                        dlg.save_file()
+                    } else {
+                        dlg.pick_file()
+                    };
+                    if let Some(p) = chosen {
+                        let _ = tx.send((target_id, p.display().to_string()));
+                        let _ = wake.send_event(UserEvent::FilePicked);
+                    }
+                });
+            }
             UiMessage::BackupImport { path, passphrase } => {
                 let src = PathBuf::from(path.trim());
                 let db_path = self.data_dir.join("millm-browser.sqlite3");
@@ -3746,6 +3782,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
     let (ai_tx, ai_rx) = mpsc::channel::<Result<GeneratedModule, String>>();
     let (ai_chat_tx, ai_chat_rx) = mpsc::channel::<Result<AiChatResult, String>>();
     let (wasm_tx, wasm_rx) = mpsc::channel::<SandboxRunReport>();
+    let (file_pick_tx, file_pick_rx) = mpsc::channel::<(String, String)>();
 
     let vault = Vault::new(data_dir.clone());
     let quick_ai = QuickAiStore::load(data_dir.clone());
@@ -3811,6 +3848,7 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
         ai_tx,
         ai_chat_tx,
         wasm_tx,
+        file_pick_tx,
         pending_page_ctx: HashMap::new(),
         page_ctx_seq: 0,
     };
@@ -3908,6 +3946,12 @@ pub fn run(payload: InitialPayload) -> anyhow::Result<()> {
                 while let Ok(report) = wasm_rx.try_recv() {
                     let now = crate::core::now_unix();
                     shell.handle_wasm_result(report, now);
+                }
+            }
+            Event::UserEvent(UserEvent::FilePicked) => {
+                while let Ok((target_id, path)) = file_pick_rx.try_recv() {
+                    let now = crate::core::now_unix();
+                    shell.push_event(&CoreEvent::FilePicked { target_id, path }, now);
                 }
             }
             Event::RedrawRequested(_) => {
