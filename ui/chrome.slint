@@ -94,7 +94,7 @@ component ReloadIcon inherits Rectangle {
 }
 
 component AudioIcon inherits Rectangle {
-    in property <color> icon-color: #33d6e6;
+    in property <color> icon-color: #d98a2b;
     in property <length> icon-size: 12px;
 
     width: icon-size;
@@ -171,7 +171,7 @@ component NavIconBtn inherits Rectangle {
         ? (accent-orange ? #3a1d14 : #13313a)
         : (ta.has-hover ? #1d2638 : transparent);
     border-width: active ? 1px : 0px;
-    border-color: accent-orange ? #ff6a3d : #33d6e6;
+    border-color: accent-orange ? #ff6a3d : #d98a2b;
 
     Text {
         width: parent.width;
@@ -207,13 +207,13 @@ component PillBtn inherits Rectangle {
     border-radius: 6px;
     background: active ? #143640 : (ta.has-hover ? bg-hover : bg);
     border-width: 1px;
-    border-color: active ? #33d6e6 : border-col;
+    border-color: active ? #d98a2b : border-col;
 
     txt := Text {
         width: parent.width;
         height: parent.height;
         text: label;
-        color: active ? #7beaf5 : fg;
+        color: active ? #e6a656 : fg;
         font-size: fsize;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -228,7 +228,7 @@ component PillBtn inherits Rectangle {
 export component ChromeWindow inherits Window {
     title: "MiLLM Browser";
     default-font-family: "Lato";
-    background: #090b10;
+    background: #111113;
     no-frame: false;
 
     // Estado sincronizado desde Rust
@@ -374,7 +374,7 @@ export component ChromeWindow inherits Window {
                                 : tab.is-private ? #ff9e7e
                                 : tab.discarded ? #4c5b75
                                 : tab.frozen ? #2d8d99
-                                : tab.active ? #33d6e6
+                                : tab.active ? #d98a2b
                                 : #64748b;
                         }
 
@@ -393,7 +393,7 @@ export component ChromeWindow inherits Window {
                                 x: 0px;
                                 y: 0px;
                                 icon-size: 12px;
-                                icon-color: #33d6e6;
+                                icon-color: #d98a2b;
                             }
                         }
 
@@ -523,9 +523,9 @@ export component ChromeWindow inherits Window {
                     min-width: 240px;
                     height: 30px;
                     border-radius: 8px;
-                    background: #090c14;
+                    background: #161619;
                     border-width: 1px;
-                    border-color: omnibox-input.has-focus ? #33d6e6 : #243047;
+                    border-color: omnibox-input.has-focus ? #d98a2b : #243047;
 
                     TouchArea {
                         mouse-cursor: text;
@@ -647,7 +647,7 @@ export component ChromeWindow inherits Window {
                             h-pad: 7px;
                             bg: #16303c;
                             bg-hover: #1f4859;
-                            fg: #7beaf5;
+                            fg: #e6a656;
                             border-col: #255a6b;
                             clicked => { root.navigate(root.omnibox-text); }
                         }
@@ -703,7 +703,7 @@ export component ChromeWindow inherits Window {
                     btn-height: 28px;
                     fsize: 10px;
                     h-pad: 7px;
-                    fg: #67e8f9;
+                    fg: #e6a656;
                     border-col: #1f4d59;
                     clicked => { root.open-panel("console", ""); }
                 }
@@ -810,9 +810,9 @@ export component ChromeWindow inherits Window {
                     width: 260px;
                     height: 25px;
                     border-radius: 6px;
-                    background: #090c14;
+                    background: #161619;
                     border-width: 1px;
-                    border-color: find-input.has-focus ? #33d6e6 : #243047;
+                    border-color: find-input.has-focus ? #d98a2b : #243047;
 
                     HorizontalLayout {
                         padding-left: 7px;
@@ -1013,7 +1013,7 @@ export component ChromeWindow inherits Window {
         y: root.chrome-top-height;
         width: parent.width;
         height: parent.height - root.chrome-top-height;
-        background: #090b10;
+        background: #111113;
 
         VerticalLayout {
             alignment: center;
@@ -1032,11 +1032,11 @@ export component ChromeWindow inherits Window {
                     border-radius: 12px;
                     background: #10242d;
                     border-width: 1px;
-                    border-color: #33d6e6;
+                    border-color: #d98a2b;
 
                     Text {
                         text: "M";
-                        color: #33d6e6;
+                        color: #d98a2b;
                         font-size: 24px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -1071,7 +1071,7 @@ export component ChromeWindow inherits Window {
                     border-radius: 12px;
                     background: #111622;
                     border-width: 1px;
-                    border-color: hero-input.has-focus ? #33d6e6 : #243047;
+                    border-color: hero-input.has-focus ? #d98a2b : #243047;
 
                     TouchArea {
                         mouse-cursor: text;
@@ -1133,8 +1133,8 @@ export component ChromeWindow inherits Window {
                             h-pad: 14px;
                             bg: #153c48;
                             bg-hover: #1c5060;
-                            fg: #7beaf5;
-                            border-col: #33d6e6;
+                            fg: #e6a656;
+                            border-col: #d98a2b;
                             clicked => {
                                 if root.hero-search-text != "" {
                                     root.navigate(root.hero-search-text);
@@ -1170,7 +1170,7 @@ export component ChromeWindow inherits Window {
                     border-radius: 12px;
                     background: sc-ta.has-hover ? #182132 : #101521;
                     border-width: 1px;
-                    border-color: sc-ta.has-hover ? #33d6e6 : #1f2839;
+                    border-color: sc-ta.has-hover ? #d98a2b : #1f2839;
 
                     VerticalLayout {
                         alignment: center;
@@ -1219,7 +1219,7 @@ export component ChromeWindow inherits Window {
                     btn-height: 30px;
                     h-pad: 12px;
                     bg: #142a33;
-                    fg: #7beaf5;
+                    fg: #e6a656;
                     border-col: #2c6e7e;
                     clicked => { root.open-panel("ai", ""); }
                 }
